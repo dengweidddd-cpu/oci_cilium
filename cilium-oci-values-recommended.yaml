@@ -1,0 +1,219 @@
+# =====================================================
+# Cilium OCI IPAM 推荐配置文件
+# =====================================================
+#
+# 用途：OCI Kubernetes 集群的生产级 Cilium 部署
+# 特点：
+#   ✅ OCI Native Routing（高性能）
+#   ✅ KubeProxyReplacement Strict（完全替代 kube-proxy）
+#   ✅ Hubble 可观测性
+#   ✅ Instance Principal 认证（免配置）
+#
+# 使用方法：
+#   1. 修改标记为 "⚠️ 必须修改" 的配置项
+#   2. helm install cilium ./install/kubernetes/cilium \
+#        --namespace kube-system \
+#        -f cilium-oci-values-recommended.yaml
+#
+# 最后更新: 2025-11-11
+# =====================================================
+
+# =====================================================
+# 镜像配置
+# =====================================================
+image:
+  repository: sin.ocir.io/sehubjapacprod/munger/cilium
+  tag: test-fix1027  # ⚠️ 修改为你的镜像版本
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: oci-registry-secret  # ⚠️ 如使用私有 Registry，需提前创建此 Secret
+
+# =====================================================
+# Operator 配置
+# =====================================================
+operator:
+  image:
+    repository: sin.ocir.io/sehubjapacprod/munger/operator-oci
+    tag: test-fix1027  # ⚠️ 修改为你的镜像版本
+    suffix: ""
+    pullPolicy: IfNotPresent
+    override: sin.ocir.io/sehubjapacprod/munger/operator-oci:test-fix1027
+  
+  replicas: 2  # 推荐至少 2 副本保证高可用
+  
+  # ⚠️ 重要说明：
+  # Helm 模板会自动将 oci.subnetTags/subnetIDs 渲染到 ConfigMap 中，
+  # Operator 启动时从 ConfigMap 读取 (--config-dir=/tmp/cilium/config-map)。
+  # 因此不需要在 extraArgs 中重复配置 --subnet-tags-filter 或 --subnet-ids-filter！
+  extraArgs:
+    - --oci-vcn-id=ocid1.vcn.oc1.ap-singapore-2.xxxxx  # ⚠️ 必须修改为你的 VCN OCID
+    - --oci-use-instance-principal=true
+    # ✅ 不需要配置 --subnet-tags-filter，Helm 会自动处理
+  
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+# =====================================================
+# IPAM 配置
+# =====================================================
+ipam:
+  mode: oci
+
+# =====================================================
+# OCI 特定配置
+# =====================================================
+oci:
+  enabled: true
+  useInstancePrincipal: true  # 推荐：使用 Instance Principal 认证
+  vcnID: ocid1.vcn.oc1.ap-singapore-2.xxxxx  # ⚠️ 必须修改为你的 VCN OCID
+  
+  # Subnet 过滤标签（只从带此标签的 Subnet 分配 IP）
+  subnetTags:
+    pod-network: "yes"  # ⚠️ 修改为你的 Subnet 标签键值对
+  
+  # 如果不使用 Instance Principal，配置 API Key 认证（不推荐）：
+  # useInstancePrincipal: false
+  # configMapName: "oci-config"
+  # secretName: "oci-credentials"
+
+# =====================================================
+# 网络配置 (OCI Native Routing)
+# =====================================================
+tunnel: disabled               # OCI 使用原生路由，不使用 VXLAN/Geneve 隧道
+identityAllocationMode: crd    # 使用 CRD 存储身份信息
+autoDirectNodeRoutes: true     # 自动配置节点间路由
+ipv4NativeRoutingCIDR: ""      # 留空自动检测 VCN CIDR
+
+endpointRoutes:
+  enabled: true  # 启用 endpoint routes
+
+# =====================================================
+# KubeProxy 替换配置 ⭐ 关键配置 ⭐
+# =====================================================
+# ⚠️ OCI Native Routing 模式下必须启用 strict 模式
+# 
+# 技术原因：
+#   OCI 原生路由绕过 iptables → kube-proxy DNAT 规则不生效
+#   → NodePort/LoadBalancer Service 无法访问
+# 
+# 解决方案：
+#   Cilium eBPF 在内核层直接处理 Service 流量
+#   完全替代 kube-proxy，支持所有 Service 类型
+#
+kubeProxyReplacement: "strict"
+k8sServiceHost: "10.0.0.234"  # ⚠️ 必须修改为你的 Master 节点 IP
+k8sServicePort: "6443"         # API Server 端口（通常为 6443）
+
+# 可选：部署后可删除 kube-proxy 以节省资源
+# kubectl delete ds -n kube-system kube-proxy
+# 收益：每节点节省 ~100MB 内存 + ~15-45m CPU
+
+# =====================================================
+# Hubble 配置（可观测性）
+# =====================================================
+hubble:
+  enabled: true
+  listenAddress: ":4244"
+  
+  tls:
+    enabled: false  # 测试环境可禁用，生产环境建议启用
+  
+  # Hubble Relay（聚合所有节点的 Hubble 数据）
+  relay:
+    enabled: true
+    replicas: 1
+  
+  # Hubble UI（Web 界面）
+  ui:
+    enabled: true
+    replicas: 1
+  
+  # Metrics（Prometheus 指标）
+  metrics:
+    enabled:
+      - dns          # DNS 查询统计
+      - drop         # 丢包统计
+      - tcp          # TCP 连接统计
+      - flow         # 流量统计
+      - port-distribution  # 端口分布
+      - icmp         # ICMP 统计
+      - http         # HTTP 请求统计
+
+# =====================================================
+# 资源限制（根据集群规模调整）
+# =====================================================
+resources:
+  limits:
+    cpu: 4000m      # 大集群可增加到 8000m
+    memory: 4Gi     # 大集群可增加到 8Gi
+  requests:
+    cpu: 1000m
+    memory: 1Gi
+
+# =====================================================
+# 调试配置（生产环境建议禁用）
+# =====================================================
+debug:
+  enabled: false
+  # verbose: "flow"  # 启用详细日志（仅调试时使用）
+
+# =====================================================
+# 安全配置
+# =====================================================
+# 推荐启用网络策略
+policyEnforcementMode: "default"  # default/always/never
+
+# =====================================================
+# 高可用配置
+# =====================================================
+# Operator 副本数（已在 operator.replicas 配置）
+# 建议至少 2 副本保证高可用
+
+# =====================================================
+# 其他推荐配置
+# =====================================================
+# 启用 eBPF Host Routing（性能优化）
+bpf:
+  hostRouting: true
+
+# 启用 Direct Server Return（DSR，性能优化）
+loadBalancer:
+  mode: dsr
+
+# IPv6 支持（如需）
+# ipv6:
+#   enabled: true
+
+# =====================================================
+# 部署后验证清单
+# =====================================================
+# 
+# ✅ 1. 检查 Cilium 状态
+#      cilium status
+# 
+# ✅ 2. 验证 KubeProxyReplacement
+#      cilium status | grep KubeProxyReplacement
+#      应显示: Strict
+# 
+# ✅ 3. 测试 NodePort Service
+#      kubectl create deployment nginx --image=nginx
+#      kubectl expose deployment nginx --type=NodePort --port=80
+#      curl http://<node-ip>:<nodeport>
+# 
+# ✅ 4. 检查 Pod IP 分配
+#      kubectl get pods -o wide
+#      验证 IP 在 VCN CIDR 范围内
+# 
+# ✅ 5. 运行连通性测试
+#      cilium connectivity test
+# 
+# ✅ 6. (可选) 删除 kube-proxy
+#      kubectl delete ds -n kube-system kube-proxy
+# 
+# =====================================================

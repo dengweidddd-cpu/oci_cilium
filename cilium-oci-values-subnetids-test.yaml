@@ -1,0 +1,107 @@
+# Cilium OCI IPAM - Subnet IDs 测试配置
+# 版本: cilium-oci-1210
+# 测试功能: 使用subnet-ids替代subnet-tags
+
+ipam:
+  mode: oci
+  operator:
+    clusterPoolIPv4PodCIDRList:
+      - "10.0.0.0/16"
+
+oci:
+  enabled: true
+  useInstancePrincipal: true
+  vcnID: "ocid1.vcn.oc1.ap-singapore-2.amaaaaaaak7gbriaqakycgfd5ot4lqbbotqsqb6erjznqrqma633t5zvr3mq"
+  
+  # 新功能测试：使用subnet-ids替代subnet-tags
+  # 请替换为实际的Subnet OCID
+  subnetIDs:
+    - "ocid1.subnet.oc1.ap-singapore-2.aaaaaaaaywgvgan6x5hhfnqpeyxdzrlptv5ge52mqtirwszylnhous4fatiq"  # sub5-pub (10.0.5.0/24)
+    - "ocid1.subnet.oc1.ap-singapore-2.aaaaaaaawzfhtzhhjx4kseqpe6zbea7fgtglelftzat2flr7joylhknmd4eq"  # sub6-pub (10.0.6.0/24)
+    - "ocid1.subnet.oc1.ap-singapore-2.aaaaaaaa3x3hgf5uvkxibgbahbm65qdvnhucqne7n5qqpwo5khikz5p3xnaa"  # sub7-pub (10.0.7.0/24)
+  
+  # 注释掉旧的subnetTags配置（测试subnet-ids优先级）
+  # subnetTags:
+  #   private-pod28-2: "yes"
+  
+  ipam:
+    preAllocate: 8
+
+k8sServiceHost: 10.0.0.234
+k8sServicePort: "6443"
+
+kubeProxyReplacement: strict
+tunnel: disabled
+
+# 使用最新构建的镜像
+image:
+  repository: sin.ocir.io/sehubjapacprod/munger/cilium
+  tag: cilium-oci-1211b
+  useDigest: false
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: oci-registry-secret
+
+operator:
+  replicas: 2
+  extraArgs:
+    - --oci-vcn-id=ocid1.vcn.oc1.ap-singapore-2.amaaaaaaak7gbriaqakycgfd5ot4lqbbotqsqb6erjznqrqma633t5zvr3mq
+    - --oci-use-instance-principal=true
+    # ✅ 不需要配置 --subnet-ids-filter
+    # Helm 模板会自动将 oci.subnetIDs 渲染到 ConfigMap 中
+    # Operator 启动时从 ConfigMap 读取 (--config-dir=/tmp/cilium/config-map)
+  
+  image:
+    override: sin.ocir.io/sehubjapacprod/munger/operator-oci:cilium-oci-1211a
+    repository: sin.ocir.io/sehubjapacprod/munger/operator-oci
+    tag: cilium-oci-1211a
+    genericName: "operator-oci"
+    useDigest: false
+    suffix: "-oci"
+    pullPolicy: Always
+
+# Hubble配置（保持现有配置）
+hubble:
+  enabled: true
+  listenAddress: :4244
+  metrics:
+    enabled:
+      - dns
+      - drop
+      - tcp
+      - flow
+      - port-distribution
+      - icmp
+      - http
+  relay:
+    enabled: true
+  tls:
+    enabled: false
+  ui:
+    enabled: true
+
+# Prometheus监控
+prometheus:
+  enabled: true
+
+identityAllocationMode: crd
+
+# Enable Agent to read CNI configuration for OCI subnet-ids
+cni:
+  configMap: cilium-cni-config
+  confFileMountPath: /tmp/cni-configuration
+  configMapKey: 05-cilium.conflist
+  customConf: true
+  chainingMode: "none"
+  config:
+    oci:
+      vcn-id: "ocid1.vcn.oc1.ap-singapore-2.amaaaaaaak7gbriaqakycgfd5ot4lqbbotqsqb6erjznqrqma633t5zvr3mq"
+      subnet-ids:
+        - "ocid1.subnet.oc1.ap-singapore-2.aaaaaaaaywgvgan6x5hhfnqpeyxdzrlptv5ge52mqtirwszylnhous4fatiq"
+        - "ocid1.subnet.oc1.ap-singapore-2.aaaaaaaawzfhtzhhjx4kseqpe6zbea7fgtglelftzat2flr7joylhknmd4eq"
+        - "ocid1.subnet.oc1.ap-singapore-2.aaaaaaaa3x3hgf5uvkxibgbahbm65qdvnhucqne7n5qqpwo5khikz5p3xnaa"
+
+# Agent extraArgs to enable reading CNI config
+extraArgs:
+  - --read-cni-conf=/tmp/cni-configuration/05-cilium.conflist

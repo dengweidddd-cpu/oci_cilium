@@ -1,0 +1,91 @@
+# =====================================================
+# Cilium OCI IPAM 配置 - 推荐生产配置
+# =====================================================
+# 
+# ⚠️ 重要提示：
+# 1. OCI Native Routing 环境下必须启用 kubeProxyReplacement: strict
+#    否则 NodePort 和 LoadBalancer 类型的 Service 将无法工作
+# 2. 本配置文件已包含所有必需的网络设置
+# 3. 部署后可选择删除 kube-proxy 以节省 ~100MB/节点的内存
+#
+# 最后更新: 2025-11-11
+# =====================================================
+
+image:
+  repository: sin.ocir.io/sehubjapacprod/munger/cilium
+  tag: test-fix1027
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: oci-registry-secret
+
+# IPAM 配置
+ipam:
+  mode: oci
+
+# OCI 特定配置
+oci:
+  enabled: true
+  useInstancePrincipal: true
+  vcnID: ocid1.vcn.oc1.ap-singapore-2.amaaaaaaak7gbriaqakycgfd5ot4lqbbotqsqb6erjznqrqma633t5zvr3mq
+  subnetTags:
+    private-pod28-2: "yes"
+
+# Operator 配置
+# ⚠️ 重要说明：
+# Helm 模板会自动将 oci.subnetTags 渲染到 ConfigMap 中，
+# Operator 启动时从 ConfigMap 读取 (--config-dir=/tmp/cilium/config-map)。
+# 因此不需要在 extraArgs 中重复配置 --subnet-tags-filter！
+operator:
+  image:
+    repository: sin.ocir.io/sehubjapacprod/munger/operator-oci
+    tag: test-fix1027
+    suffix: ""
+    pullPolicy: IfNotPresent
+    override: sin.ocir.io/sehubjapacprod/munger/operator-oci:test-fix1027
+  extraArgs:
+    - --oci-vcn-id=ocid1.vcn.oc1.ap-singapore-2.amaaaaaaak7gbriaqakycgfd5ot4lqbbotqsqb6erjznqrqma633t5zvr3mq
+    - --oci-use-instance-principal=true
+    # ✅ 不需要配置 --subnet-tags-filter，Helm 会自动处理
+
+# =====================================================
+# 网络配置 (OCI Native Routing)
+# =====================================================
+tunnel: disabled               # OCI 使用原生路由，不使用隧道
+identityAllocationMode: crd    # 使用 CRD 存储身份信息
+autoDirectNodeRoutes: true     # 自动配置节点间路由
+
+# =====================================================
+# KubeProxy 替换配置 ⭐ 关键配置 ⭐
+# =====================================================
+# ⚠️ OCI Native Routing 模式下必须启用 strict 模式
+# 原因：OCI 路由绕过 iptables，导致 kube-proxy DNAT 规则失效
+# 解决：Cilium eBPF 在内核层直接处理 Service 流量
+kubeProxyReplacement: "strict"
+k8sServiceHost: "10.0.0.234"  # ⚠️ 修改为你的 Master 节点 IP
+k8sServicePort: "6443"         # API Server 端口（通常为 6443）
+
+# 说明：
+# - strict 模式：Cilium 完全接管所有 Service 类型（ClusterIP/NodePort/LoadBalancer）
+# - k8sServiceHost/Port：确保 Cilium Agent 可直连 API Server
+# - 部署后 kube-proxy 可安全删除（可选优化，节省资源）
+
+# Hubble 配置
+hubble:
+  enabled: true
+  listenAddress: ":4244"
+  tls:
+    enabled: false
+  relay:
+    enabled: true
+  ui:
+    enabled: true
+  metrics:
+    enabled:
+      - dns
+      - drop
+      - tcp
+      - flow
+      - port-distribution
+      - icmp
+      - http

@@ -677,7 +677,12 @@ oci:
 
 # 3. Operator 配置 (必须配置正确的镜像)
 # operator.replicas: 建议至少为2，以实现高可用。
-# extraArgs: 为Cilium Operator传递额外的命令行参数。
+# 
+# 重要说明：
+# Helm 模板会自动将上面的 oci.subnetIDs 和 oci.subnetTags 渲染到 ConfigMap 中，
+# Operator 启动时会自动从 ConfigMap 读取这些配置 (--config-dir=/tmp/cilium/config-map)。
+# 因此，不需要在 extraArgs 中重复配置 --subnet-ids-filter 或 --subnet-tags-filter！
+#
 operator:
   replicas: 2
   image:
@@ -689,12 +694,7 @@ operator:
   extraArgs:
     - --oci-vcn-id=ocid1.vcn.oc1.iad.amaaaaaaak7gbriaizho7fv65iaqrnhdc3vfle6jiv2sgsswpjnpgjrdcm3q
     - --oci-use-instance-principal=true
-    # --- 方案A: 使用Subnet Tags ---
-    # 确保这个标签与 oci.subnetTags 中的设置匹配。
-    #- --subnet-tags-filter=cilium-pod-network=yes
-    # --- 方案B: 使用Subnet IDs ---
-    # 注意: 参数名是 --subnet-ids-filter，不是 --oci-subnet-ids
-    - --subnet-ids-filter=ocid1.subnet.oc1.iad.aaaaaaaanunstijyowi32jjpfb4kihw6frohqazgj6pzhxxklaieyebqbcyq,ocid1.subnet.oc1.iad.aaaaaaaa76gazayv4mmyzbajqi3nitehxltd23rpiiocmmltqynw2f5m7jxq,ocid1.subnet.oc1.iad.aaaaaaaa7gxo2zdqthpdqbgeeguvzossbbntoypf6hy7iwwrm3wgvrolkv4a
+
 
 # 4. 网络与 eBPF 配置
 # tunnel: disabled: 启用OCI原生路由模式，性能更优。
@@ -888,11 +888,14 @@ kubectl get ciliumnode
 #### 4.2 验证配置生效
 
 ```bash
-# 验证Subnet配置
-kubectl logs -n kube-system deployment/cilium-operator --tail=50 | grep -E "subnet-tags-filter|subnet-ids-filter"
+# 验证Subnet配置 - 从ConfigMap读取
+kubectl get configmap cilium-config -n kube-system -o yaml | grep -E "subnet-tags-filter|subnet-ids-filter"
 
-# 方案A应该看到: --subnet-tags-filter='cilium-pod-network=yes'
-# 方案B应该看到: --subnet-ids-filter=ocid1.subnet...
+# 方案A应该看到: subnet-tags-filter: '{"cilium-pod-network":"yes"}'
+# 方案B应该看到: subnet-ids-filter: "ocid1.subnet...,ocid1.subnet..."
+
+# 验证Operator日志
+kubectl logs -n kube-system deployment/cilium-operator --tail=50 | grep -E "subnet-tags-filter|subnet-ids-filter|Subnet included"
 ```
 
 #### 4.3 创建测试Pod
@@ -1267,8 +1270,8 @@ resource "oci_core_vnic_attachment" "secondary_vnic" {
    ```
 
 **实际测试结果 (2025年12月14日验证)**:
-- ✅ 同子网 Pod 通信: 正常 (0% packet loss)
-- ✅ 跨子网 Pod 通信: 正常 (启用 Skip Source/Dest Check 后)
+- 同子网 Pod 通信: 正常 (0% packet loss)
+- 跨子网 Pod 通信: 正常 (启用 Skip Source/Dest Check 后)
 
 
 ---
@@ -1633,15 +1636,31 @@ unknown flag: --oci-subnet-ids
 **根本原因**:
 参数名称错误。正确的参数名是 `--subnet-ids-filter`，不是 `--oci-subnet-ids`。
 
-**解决方案**: 修改 values.yaml 中的 operator.extraArgs
+**解决方案**: 
+
+**推荐方式（无需在 extraArgs 中配置）**：
+Helm 模板会自动将 `oci.subnetIDs` 渲染到 ConfigMap 中，Operator 启动时从 ConfigMap 读取配置 (`--config-dir=/tmp/cilium/config-map`)，因此无需在 extraArgs 中配置。
 
 ```yaml
-# 错误
+# ✅ 推荐配置 - 只需在 oci 部分配置
+oci:
+  enabled: true
+  subnetIDs:
+    - "ocid1.subnet.oc1.iad.xxx"
+    - "ocid1.subnet.oc1.iad.yyy"
+
 operator:
   extraArgs:
-    - --oci-subnet-ids=ocid1.subnet...
+    - --oci-vcn-id=ocid1.vcn.xxx
+    - --oci-use-instance-principal=true
+    # 不需要配置 --subnet-ids-filter，Helm 会自动处理
+```
 
-# 正确
+**备选方式（直接命令行参数）**：
+如果因特殊原因需要在 extraArgs 中配置，请使用正确的参数名：
+
+```yaml
+# 仅在需要时使用（不推荐）
 operator:
   extraArgs:
     - --subnet-ids-filter=ocid1.subnet.oc1.iad.xxx,ocid1.subnet.oc1.iad.yyy
@@ -1651,8 +1670,8 @@ operator:
 ```
 --oci-vcn-id string              VCN OCID
 --oci-use-instance-principal     使用 Instance Principal 认证 (默认 true)
---subnet-ids-filter strings      Subnet OCID 列表 (逗号分隔)
---subnet-tags-filter map         Subnet 标签过滤 (k1=v1,k2=v2)
+--subnet-ids-filter strings      Subnet OCID 列表 (逗号分隔) - 自动从 ConfigMap 读取
+--subnet-tags-filter map         Subnet 标签过滤 (k1=v1,k2=v2) - 自动从 ConfigMap 读取
 ```
 
 ### Q13: 配置了 subnetIDs 但 VNIC 仍在其他子网创建
