@@ -1,0 +1,5 @@
+# 排除文档和临时文件
+Dengwei/
+backup/
+*.log
+operator/operator

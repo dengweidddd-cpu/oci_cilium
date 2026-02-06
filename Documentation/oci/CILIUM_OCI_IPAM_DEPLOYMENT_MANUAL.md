@@ -1,5 +1,9 @@
 # Cilium OCI IPAM 部署手册
 
+**版本**: v1.15.2 OCI 定制版  
+**Operator版本**: oci-1214-fix  
+**最后更新**: 2025年12月14日
+
 ## 目录
 
 1. [概述](#1-概述)
@@ -11,6 +15,10 @@
 7. [多VNIC配置](#7-多vnic配置)
 8. [Hubble配置](#8-hubble配置)
 9. [常见问题](#9-常见问题)
+   - [9.1 部署问题](#91-部署问题)
+   - [9.2 网络问题](#92-网络问题)
+   - [9.3 Hubble问题](#93-hubble问题)
+10. [跨子网通信排查指南](#10-跨子网通信排查指南) ⭐ 新增
 
 ---
 
@@ -466,8 +474,24 @@ ipam:
 oci:
   enabled: true
   vcnID: "ocid1.vcn.oc1.ap-singapore-1.xxxxx"  # 替换为实际VCN OCID
-  subnetOCID: "ocid1.subnet.oc1.ap-singapore-1.xxxxx"  # 主Subnet OCID
+  subnetOCID: "ocid1.subnet.oc1.ap-singapore-1.xxxxx"  # 主Subnet OCID（保持向后兼容）
   useInstancePrincipal: true  # 使用Instance Principal认证
+  
+  # === 多VNIC自动创建方式 ===
+  
+  # 方式1: 使用Subnet Tags（推荐）
+  # 通过标签自动发现和使用符合条件的所有子网
+  # subnetTags:
+  #   cilium-pod-network: "yes"
+  #   environment: "production"  # 可选：多个标签AND关系
+  
+  # 方式2: 使用Subnet IDs（精确控制）
+  # 明确指定允许使用的子网OCID列表
+  # subnetIDs:
+  #   - "ocid1.subnet.oc1.ap-singapore-1.aaaaaaaasxqs7nn7h6jtb5e2hcrtvxxxxxxxxxfwzq"
+  #   - "ocid1.subnet.oc1.ap-singapore-1.aaaaaaaay7brbktbvxr5bmlabqvxxxxxxxxxxlvca"
+  
+  # ⚠️ 注意：subnetTags 和 subnetIDs 不要同时配置，subnetIDs 优先级更高
   
   # 如果使用API Key，配置以下项：
   # useInstancePrincipal: false
@@ -1290,6 +1314,150 @@ hubble observe --pod <source-pod>
 #    OCI模式下需要VCN内路由配置正确
 ```
 
+#### Q6: 跨子网Pod通信失败 (多VNIC场景)
+
+> ⚠️ **重要**：这是使用多子网（subnet-ids-filter）部署时最常见的问题！
+
+**场景描述：**
+- 使用 `subnet-ids-filter` 配置多个 Pod 子网（如 10.0.5.0/24 和 10.0.6.0/24）
+- 同子网内 Pod 通信正常
+- **跨子网** Pod 通信失败（如 10.0.5.x → 10.0.6.x）
+
+**症状：**
+```bash
+# 从 10.0.5.x 的 Pod ping 10.0.6.x 的 Pod
+kubectl exec <pod-in-sub5> -- ping -c 3 10.0.6.96
+# 3 packets transmitted, 0 packets received, 100% packet loss
+```
+
+**根本原因：OCI VNIC Source/Destination Check**
+
+Cilium OCI IPAM 使用 **native routing** 模式。Pod 的回复数据包可能从任意网卡发出：
+
+```
+Pod 10.0.6.96 (在节点的 enp1s0 VNIC 上分配)
+         ↓
+收到请求后发送回复，源地址 = 10.0.6.96
+         ↓
+通过 enp0s5 (10.0.5.x VNIC) 发出  ← OCI 默认会丢弃！
+```
+
+OCI 的 Source/Destination Check 会验证：出站数据包的源 IP 必须属于该 VNIC 所在子网。
+
+**完整排查步骤：**
+
+**Step 1: 确认问题范围**
+```bash
+# 测试同子网通信（应该成功）
+kubectl exec <pod-10.0.5.x> -- ping -c 3 <another-pod-10.0.5.x>
+
+# 测试跨子网通信（可能失败）
+kubectl exec <pod-10.0.5.x> -- ping -c 3 <pod-10.0.6.x>
+```
+
+**Step 2: 节点级别连通性检查**
+```bash
+# SSH 到节点，检查辅助 VNIC 的 IP
+ip addr show
+
+# 从节点 ping 另一节点的辅助 VNIC IP
+ping -c 3 10.0.6.112
+
+# 如果节点级别也不通，检查 iptables
+sudo iptables -L INPUT -n --line-numbers
+sudo iptables -L FORWARD -n --line-numbers
+
+# 如果看到 REJECT 规则，需要添加 ACCEPT 规则
+sudo iptables -I INPUT -s 10.0.5.0/24 -j ACCEPT
+sudo iptables -I INPUT -s 10.0.6.0/24 -j ACCEPT
+sudo iptables -I FORWARD -s 10.0.5.0/24 -j ACCEPT
+sudo iptables -I FORWARD -s 10.0.6.0/24 -j ACCEPT
+```
+
+**Step 3: tcpdump 抓包分析**
+```bash
+# 在目标节点上抓包
+sudo tcpdump -i any icmp -n
+
+# 在源 Pod 执行 ping
+kubectl exec <source-pod> -- ping -c 1 <target-pod-ip>
+
+# 观察抓包结果：
+# ✓ 如果看到 request 和 reply，但源 Pod 没收到 → VNIC Source Check 问题
+# ✓ 如果只看到 request，没有 reply → 目标节点路由问题
+```
+
+**Step 4: 检查并清理陈旧的 Policy Routing 规则**
+```bash
+# 查看 policy routing 规则
+ip rule list
+
+# 如果看到类似这样的规则（旧版本 bug 遗留）：
+# 211: from 10.0.6.133 lookup 211
+# 这些是节点 VNIC primary IP，不应该有这样的规则
+
+# 清理方法：
+sudo ip rule del from 10.0.6.133 lookup 211
+```
+
+**解决方案：启用 Skip Source/Destination Check**
+
+> 🔑 **核心解决方案**：在 OCI 控制台或使用 CLI 为所有 VNIC 启用 "Skip Source/Destination Check"
+
+**方式 1: OCI 控制台**
+1. 登录 OCI Console
+2. 进入 Compute → Instances → 选择节点
+3. 点击 Attached VNICs
+4. 对每个 VNIC，点击编辑
+5. 勾选 "Skip source/destination check"
+6. 保存
+
+**方式 2: OCI CLI**
+```bash
+# 获取节点的所有 VNIC
+INSTANCE_ID=$(oci compute instance list \
+  --compartment-id $COMPARTMENT_OCID \
+  --display-name <node-name> \
+  --query 'data[0].id' --raw-output)
+
+# 列出该实例的所有 VNIC
+oci compute vnic-attachment list \
+  --compartment-id $COMPARTMENT_OCID \
+  --instance-id $INSTANCE_ID
+
+# 为每个 VNIC 启用 skip source/dest check
+oci network vnic update --vnic-id <vnic-id> --skip-source-dest-check true
+```
+
+**方式 3: Terraform (推荐用于生产环境自动化)**
+```hcl
+resource "oci_core_vnic_attachment" "secondary_vnic" {
+  instance_id = oci_core_instance.node.id
+  
+  create_vnic_details {
+    subnet_id              = var.pod_subnet_id
+    skip_source_dest_check = true  # 关键设置
+  }
+}
+```
+
+**验证修复：**
+```bash
+# 再次测试跨子网通信
+kubectl exec <pod-10.0.5.x> -- ping -c 3 <pod-10.0.6.x>
+# 期望输出:
+# 3 packets transmitted, 3 packets received, 0% packet loss
+```
+
+**生产环境检查清单：**
+
+| 项目 | 必须配置 | 说明 |
+|------|---------|------|
+| Skip Source/Dest Check | ✅ 是 | 每个 VNIC 都需要 |
+| VCN Security List | ✅ 是 | 允许所有 Pod 子网互通 |
+| 手动 iptables 规则 | ❌ 否 | 启用 Skip Check 后不需要 |
+| 手动路由规则 | ❌ 否 | Cilium 自动管理 |
+
 ### 9.3 Hubble问题
 
 #### Q6: Hubble Relay CrashLoopBackOff
@@ -1453,9 +1621,272 @@ kubectl logs -n kube-system deployment/cilium-operator | grep -i oci
 
 ---
 
-## 10. 附录
+## 10. 跨子网通信排查指南
 
-### 10.1 完整命令速查
+> 本章节记录了 2025年12月 实际排查多子网 Pod 通信问题的完整思路和命令，适用于使用 `subnet-ids-filter` 配置多 Pod 子网的场景。
+
+### 10.1 问题背景
+
+**场景描述：**
+- 3 节点 Kubernetes 集群，Cilium OCI IPAM 模式
+- 配置了 2 个 Pod 子网：`10.0.5.0/24` (sub5) 和 `10.0.6.0/24` (sub6)
+- 每个节点有 2 个 VNIC，分别连接到两个子网
+- VCN Security List 已全部放开
+
+**问题现象：**
+- 同子网 Pod 通信正常（10.0.5.x ↔ 10.0.5.x ✓）
+- 跨子网 Pod 通信失败（10.0.5.x ↔ 10.0.6.x ✗）
+
+### 10.2 完整排查流程
+
+#### 阶段一：确认问题范围
+
+```bash
+# 1. 检查 Pod 分布
+kubectl get pods -o wide -A | grep -E "10\.0\.[56]\."
+
+# 2. 测试同子网通信（应该成功）
+kubectl exec <pod-10.0.5.x> -- ping -c 3 <another-pod-10.0.5.x>
+# 期望: 0% packet loss
+
+# 3. 测试跨子网通信（可能失败）
+kubectl exec <pod-10.0.5.x> -- ping -c 3 <pod-10.0.6.x>
+# 问题现象: 100% packet loss
+```
+
+#### 阶段二：节点层面连通性检查
+
+```bash
+# SSH 到节点
+ssh ubuntu@<node-ip>
+
+# 1. 查看网络接口配置
+ip addr show
+
+# 输出示例：
+# enp0s5: inet 10.0.5.2/24  ← 主 VNIC (sub5)
+# enp1s0: inet 10.0.6.133/24 ← 辅助 VNIC (sub6)
+
+# 2. 测试节点间辅助 VNIC 通信
+# 从节点 A (10.0.6.133) ping 节点 B (10.0.6.112)
+ping -c 3 10.0.6.112
+
+# 如果失败，说明节点层面就有问题
+```
+
+#### 阶段三：iptables 防火墙检查
+
+```bash
+# 1. 查看 INPUT 链规则
+sudo iptables -L INPUT -n --line-numbers
+
+# OCI Linux 默认规则示例 (可能导致问题):
+# Chain INPUT (policy ACCEPT)
+# 1    ACCEPT     all  --  0.0.0.0/0  0.0.0.0/0  state RELATED,ESTABLISHED
+# ...
+# 10   REJECT     all  --  0.0.0.0/0  0.0.0.0/0  reject-with icmp-host-prohibited
+
+# 2. 如果看到 REJECT 规则，添加 ACCEPT 规则
+sudo iptables -I INPUT -s 10.0.5.0/24 -j ACCEPT
+sudo iptables -I INPUT -s 10.0.6.0/24 -j ACCEPT
+sudo iptables -I FORWARD -s 10.0.5.0/24 -j ACCEPT
+sudo iptables -I FORWARD -s 10.0.6.0/24 -j ACCEPT
+
+# 3. 重新测试节点间通信
+ping -c 3 10.0.6.112
+# 如果成功，说明是 iptables 防火墙问题
+```
+
+#### 阶段四：Policy Routing 规则检查
+
+```bash
+# 1. 查看 policy routing 规则
+ip rule list
+
+# 问题示例 - 陈旧的 VNIC primary IP 规则：
+# 211: from 10.0.6.133 lookup 211
+# 这是之前 bug 导致的，VNIC 主 IP 被错误地添加了 policy routing
+
+# 2. 检查路由表内容
+ip route show table 211
+
+# 3. 清理陈旧规则
+sudo ip rule del from 10.0.6.133 lookup 211
+
+# 4. 批量清理所有 10.0.6.x 的陈旧规则
+for ip in $(ip rule list | grep "from 10.0.6" | awk '{print $3}'); do
+    sudo ip rule del from $ip lookup 211 2>/dev/null
+done
+```
+
+#### 阶段五：深度抓包分析（关键步骤）
+
+```bash
+# 在目标 Pod 所在节点上抓包
+sudo tcpdump -i any icmp -n &
+
+# 在源 Pod 执行 ping
+kubectl exec <source-pod> -- ping -c 1 <target-pod-ip>
+
+# 分析抓包结果：
+# ✓ 看到 request 和 reply，但源 Pod 没收到
+#   → OCI VNIC Source/Destination Check 问题
+#
+# ✗ 只看到 request，没有 reply
+#   → 目标节点路由或防火墙问题
+```
+
+**抓包输出示例（问题现象）：**
+```
+# 请求到达目标节点
+10.0.5.250 > 10.0.6.96: ICMP echo request
+
+# 目标 Pod 发送了回复
+10.0.6.96 > 10.0.5.250: ICMP echo reply
+
+# 但是！回复是从 enp0s5 (10.0.5.x VNIC) 发出的
+# OCI 会丢弃这个包，因为源 IP 10.0.6.96 不属于该 VNIC 的子网
+```
+
+### 10.3 根本原因分析
+
+**问题核心：OCI VNIC Source/Destination Check**
+
+Cilium OCI IPAM 使用 **native routing** 模式（非隧道模式）。这意味着：
+
+1. Pod 发送数据包时，内核根据目标地址选择路由
+2. 回复数据包可能从任意网卡发出（取决于内核路由决策）
+3. OCI 默认会验证：**出站数据包的源 IP 必须属于该 VNIC 所在子网**
+
+**数据流示例：**
+```
+Pod A (10.0.5.250 @ node-w2)
+         ↓
+发送请求到 Pod B (10.0.6.96 @ node-vnic1)
+         ↓
+请求通过 enp0s5 → VCN → enp1s0 到达 Pod B ✓
+         ↓
+Pod B 回复，源地址 = 10.0.6.96
+         ↓
+回复通过 enp0s5 (10.0.5.x VNIC) 发出 ← 问题！
+         ↓
+OCI 丢弃：源 IP 10.0.6.96 不属于 10.0.5.x 子网 ✗
+```
+
+### 10.4 解决方案
+
+> 🔑 **核心解决方案**：为所有 VNIC 启用 "Skip Source/Destination Check"
+
+#### 方式 1: OCI 控制台（推荐用于测试）
+
+1. 登录 OCI Console → Compute → Instances
+2. 选择节点 → Attached VNICs
+3. 对每个 VNIC 点击 "Edit"
+4. 勾选 **"Skip source/destination check"**
+5. 保存
+
+#### 方式 2: OCI CLI（推荐用于脚本化）
+
+```bash
+# 获取实例的所有 VNIC
+COMPARTMENT_OCID="ocid1.compartment.oc1..xxx"
+
+# 列出所有实例的 VNIC
+for instance in $(oci compute instance list \
+    --compartment-id $COMPARTMENT_OCID \
+    --lifecycle-state RUNNING \
+    --query 'data[*].id' --raw-output | tr ',' '\n'); do
+    
+    echo "Processing instance: $instance"
+    
+    # 获取该实例的所有 VNIC attachments
+    for vnic_id in $(oci compute vnic-attachment list \
+        --compartment-id $COMPARTMENT_OCID \
+        --instance-id $instance \
+        --query 'data[*]."vnic-id"' --raw-output | tr ',' '\n'); do
+        
+        echo "  Enabling skip-source-dest-check for VNIC: $vnic_id"
+        oci network vnic update --vnic-id $vnic_id --skip-source-dest-check true
+    done
+done
+```
+
+#### 方式 3: Terraform（推荐用于生产环境）
+
+```hcl
+resource "oci_core_vnic_attachment" "secondary_vnic" {
+  instance_id = oci_core_instance.k8s_node.id
+  
+  create_vnic_details {
+    subnet_id              = var.pod_subnet_id
+    display_name           = "pod-vnic-${count.index}"
+    skip_source_dest_check = true  # 关键配置
+    assign_public_ip       = false
+  }
+}
+```
+
+### 10.5 验证修复
+
+```bash
+# 1. 重新测试跨子网通信
+kubectl exec <pod-10.0.5.x> -- ping -c 3 <pod-10.0.6.x>
+
+# 期望输出：
+# PING 10.0.6.96: 3 packets transmitted, 3 packets received, 0% packet loss
+# round-trip min/avg/max = 0.412/0.441/0.462 ms
+
+# 2. 双向测试
+kubectl exec <pod-10.0.6.x> -- ping -c 3 <pod-10.0.5.x>
+
+# 期望：两个方向都成功
+```
+
+### 10.6 生产环境检查清单
+
+| 检查项 | 必须 | 说明 |
+|-------|------|------|
+| Skip Source/Dest Check | ✅ | 每个 VNIC 都需要启用 |
+| VCN Security List | ✅ | 允许所有 Pod 子网 CIDR 互通 |
+| VCN Route Table | ✅ | 子网间有路由（通常默认有） |
+| iptables 规则 | ⚠️ | 如果 OS 有默认 REJECT，需处理 |
+| Policy Routing | ⚠️ | 升级后检查是否有陈旧规则 |
+| 手动路由规则 | ❌ | 启用 Skip Check 后不需要 |
+
+### 10.7 常用排查命令汇总
+
+```bash
+# === 网络检查 ===
+ip addr show                          # 查看网络接口
+ip route show                         # 查看主路由表
+ip route show table 211               # 查看 policy routing 表
+ip rule list                          # 查看 policy routing 规则
+
+# === iptables 检查 ===
+sudo iptables -L INPUT -n --line-numbers
+sudo iptables -L FORWARD -n --line-numbers
+sudo iptables -L -t nat -n            # NAT 表
+
+# === 抓包 ===
+sudo tcpdump -i any icmp -n           # ICMP 流量
+sudo tcpdump -i enp1s0 -n             # 指定接口
+sudo tcpdump -i any host 10.0.6.96 -n # 指定 IP
+
+# === Cilium 状态 ===
+kubectl get ciliumnode -o wide
+kubectl describe ciliumnode <node>
+kubectl logs -n kube-system -l k8s-app=cilium --tail=100
+
+# === OCI CLI ===
+oci network vnic get --vnic-id <vnic-id> | grep skip
+oci network vnic update --vnic-id <vnic-id> --skip-source-dest-check true
+```
+
+---
+
+## 11. 附录
+
+### 11.1 完整命令速查
 
 ```bash
 # === 安装 ===
@@ -1485,14 +1916,15 @@ helm uninstall cilium -n kube-system
 kubectl delete crd ciliumnodes.cilium.io
 ```
 
-### 10.2 参考资源
+### 11.2 参考资源
 
 - **Cilium官方文档**: https://docs.cilium.io
 - **OCI文档**: https://docs.oracle.com/en-us/iaas/
 - **GitHub仓库**: https://github.com/cilium/cilium
+- **OCI Cilium Fork**: https://github.com/iafboy/oci_cilium
 - **社区支持**: https://cilium.io/slack
 
-### 10.3 技术支持
+### 11.3 技术支持
 
 遇到问题请联系：
 - **邮箱**: CE&&SEHUB 
@@ -1500,6 +1932,6 @@ kubectl delete crd ciliumnodes.cilium.io
 
 ---
 
-**文档版本：** 1.0  
-**最后更新：** 2025年10月27日  
+**文档版本：** 2.0  
+**最后更新：** 2025年12月14日  
 **维护人：** Dengwei

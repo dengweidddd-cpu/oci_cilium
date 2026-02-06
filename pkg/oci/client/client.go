@@ -46,6 +46,9 @@ var maxAttachRetries = wait.Backoff{
 type OCIClient struct {
 	// Compartment:VCN = 1:N
 	CompartmentID string
+	// VcnID is the VCN ID that this client should operate within
+	// When set, ListSubnets will be scoped to this VCN to support IAM policies with target.vcn.id conditions
+	VcnID string
 
 	// identityClient       *identity.IdentityClient
 	VirtualNetworkClient *core.VirtualNetworkClient
@@ -227,6 +230,11 @@ func (c *OCIClient) ListSubnets(ctx context.Context) (ipamTypes.SubnetMap, error
 			CompartmentId: &c.CompartmentID,
 			Limit:         &limit,
 			Page:          page,
+		}
+		// Add VcnId filter if configured to support IAM policies with target.vcn.id conditions
+		if c.VcnID != "" {
+			request.VcnId = &c.VcnID
+			log.WithField("vcnID", c.VcnID).Debug("ListSubnets: filtering by VCN ID")
 		}
 
 		resp, err := c.VirtualNetworkClient.ListSubnets(ctx, request)
@@ -474,12 +482,18 @@ func (c *OCIClient) GetSecurityGroups(ctx context.Context) (types.SecurityGroupM
 }
 
 func (c *OCIClient) AttachNetworkInterface(ctx context.Context, instanceID, subnetID string) (string, error) {
+	// Enable skipSourceDestCheck by default to allow cross-subnet communication
+	// This is required for CNI networking where Pod IPs differ from VNIC primary IPs
+	// See: https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/managingroutetables.htm#privateip
+	skipSourceDestCheck := true
+
 	resp, err := c.ComputeClient.AttachVnic(
 		ctx,
 		core.AttachVnicRequest{
 			AttachVnicDetails: core.AttachVnicDetails{
 				CreateVnicDetails: &core.CreateVnicDetails{
-					SubnetId: &subnetID,
+					SubnetId:            &subnetID,
+					SkipSourceDestCheck: &skipSourceDestCheck,
 					// AssignPublicIp: common.Bool(false),
 				},
 				InstanceId: &instanceID,

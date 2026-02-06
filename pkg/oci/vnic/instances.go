@@ -326,6 +326,25 @@ func (m *InstancesManager) InstanceSync(ctx context.Context, instanceID string) 
 		return time.Time{}
 	}
 
+	// Apply subnet-ids-filter from operator configuration (same as Resync)
+	subnetIDsFilter := operatorOption.Config.IPAMSubnetsIDs
+	if len(subnetIDsFilter) > 0 {
+		// Build whitelist map for fast lookup
+		whitelistMap := make(map[string]bool)
+		for _, id := range subnetIDsFilter {
+			whitelistMap[id] = true
+		}
+
+		// Filter subnets - only keep those in whitelist
+		filteredSubnets := make(ipamTypes.SubnetMap)
+		for id, subnet := range subnets {
+			if whitelistMap[id] {
+				filteredSubnets[id] = subnet
+			}
+		}
+		subnets = filteredSubnets
+	}
+
 	// Create a new instance map for this specific instance
 	instances := ipamTypes.NewInstanceMap()
 

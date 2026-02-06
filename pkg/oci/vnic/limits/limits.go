@@ -77,28 +77,49 @@ func UpdateFromAPI(ctx context.Context, client *client.OCIClient) error {
 
 	log.Infof("Searching VCN info from OCI, vcnID: %s", vcnID)
 
-	// https://docs.oracle.com/en-us/iaas/api/#/en/search/20180409/ResourceSummary/SearchResources
-	req := resourcesearch.SearchResourcesRequest{
-		SearchDetails: resourcesearch.FreeTextSearchDetails{
-			Text: common.String(vcnID),
-		},
+	// Set VcnID in client for ListSubnets filtering (supports IAM target.vcn.id conditions)
+	client.VcnID = vcnID
+
+	// Method 1: Try to get VCN directly using GetVcn API (more reliable)
+	vcnReq := core.GetVcnRequest{
+		VcnId: common.String(vcnID),
 	}
-	r, err := client.ResourceSearchClient.SearchResources(context.Background(), req)
+	vcnResp, err := client.VirtualNetworkClient.GetVcn(ctx, vcnReq)
 	if err != nil {
-		return fmt.Errorf("failed to search VCN resources: %w", err)
+		log.WithError(err).Warning("Failed to get VCN directly, falling back to resource search")
+
+		// Method 2: Fall back to resource search if GetVcn fails
+		req := resourcesearch.SearchResourcesRequest{
+			SearchDetails: resourcesearch.FreeTextSearchDetails{
+				Text: common.String(vcnID),
+			},
+		}
+		r, err := client.ResourceSearchClient.SearchResources(context.Background(), req)
+		if err != nil {
+			return fmt.Errorf("failed to search VCN resources: %w", err)
+		}
+
+		if r.Items == nil || len(r.Items) == 0 {
+			return fmt.Errorf("empty VCN info in search result. Please ensure the VCN ID is correct and you have 'inspect vcns' permission")
+		}
+
+		compartmentID := r.Items[0].CompartmentId
+		client.CompartmentID = *compartmentID
+		log.Infof("Got compartmentID from resource search: %s", *compartmentID)
+	} else {
+		// Successfully got VCN info directly
+		if vcnResp.Vcn.CompartmentId == nil {
+			return fmt.Errorf("VCN %s has no compartment ID", vcnID)
+		}
+		client.CompartmentID = *vcnResp.Vcn.CompartmentId
+		log.Infof("Got compartmentID from GetVcn API: %s", client.CompartmentID)
 	}
 
-	if r.Items == nil || len(r.Items) == 0 {
-		return fmt.Errorf("empty VCN info in search result")
-	}
-
-	compartmentID := r.Items[0].CompartmentId
-	client.CompartmentID = *compartmentID
-	log.Infof("Listing shapes with compartmentID %s", *compartmentID)
+	log.Infof("Listing shapes with compartmentID %s", client.CompartmentID)
 
 	// List shapes (instance types)
 	request := core.ListShapesRequest{
-		CompartmentId: compartmentID,
+		CompartmentId: &client.CompartmentID,
 		// ImageId:       imageID,
 	}
 	// API: https://docs.oracle.com/en-us/iaas/api/#/en/iaas/20160918/Shape/ListShapes

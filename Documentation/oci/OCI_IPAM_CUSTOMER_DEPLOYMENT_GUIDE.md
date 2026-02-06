@@ -424,12 +424,116 @@ Allow dynamic-group cilium-k8s-nodes to manage vnic-attachments in compartment <
 Allow dynamic-group cilium-k8s-nodes to use subnets in compartment <YOUR_COMPARTMENT_NAME>
 Allow dynamic-group cilium-k8s-nodes to use private-ips in compartment <YOUR_COMPARTMENT_NAME>
 Allow dynamic-group cilium-k8s-nodes to use network-security-groups in compartment <YOUR_COMPARTMENT_NAME>
-Allow dynamic-group cilium-k8s-nodes to read instances in compartment <YOUR_COMPARTMENT_NAME>
+Allow dynamic-group cilium-k8s-nodes to manage instances in compartment <YOUR_COMPARTMENT_NAME>
+Allow dynamic-group cilium-k8s-nodes to inspect compartments in compartment <YOUR_COMPARTMENT_NAME>
 Allow dynamic-group cilium-k8s-nodes to inspect vcns in compartment <YOUR_COMPARTMENT_NAME>
 Allow dynamic-group cilium-k8s-nodes to read virtual-network-family in compartment <YOUR_COMPARTMENT_NAME>
 EOF
 
 
+```
+
+> **权限说明**:
+> | 权限 | 用途 | 必需 |
+> |------|------|------|
+> | `manage vnics` | 创建/更新 VNIC | ✅ |
+> | `manage vnic-attachments` | 将 VNIC 附加到实例 | ✅ |
+> | `use subnets` | 在子网中创建 VNIC | ✅ |
+> | `use private-ips` | 为 Pod 分配 IP | ✅ |
+> | `use network-security-groups` | 关联 NSG 到 VNIC | 可选 |
+> | `manage instances` | VNIC attachment 需要对实例的操作权限 | ✅ |
+> | `inspect compartments` | 查询 Compartment 信息 | ✅ |
+> | `inspect vcns` | 查询 VCN 配置 | ✅ |
+> | `read virtual-network-family` | 读取网络资源 | ✅ |
+
+##### 推荐: VCN级别权限隔离 (限制 manage instances 范围)
+
+**客户关注点**: `manage instances` 权限过大，可能影响到 Compartment 内的其他实例。
+
+**解决方案**: 使用 `where` 子句将权限限制到特定 VCN 内的实例：
+
+```bash
+# VCN级别权限隔离 Policy 模板
+# 将 <YOUR_VCN_OCID> 替换为您的 VCN OCID
+
+cat > ~/cilium-oci-policy-vcn-scoped.txt <<'EOF'
+# ============================================
+# VCN 级别权限隔离 - 推荐配置
+# ============================================
+
+# VNIC 管理 - 仅限指定 VCN
+Allow dynamic-group cilium-k8s-nodes to manage vnics in compartment <YOUR_COMPARTMENT_NAME>
+  where target.vcn.id = '<YOUR_VCN_OCID>'
+
+# VNIC Attachment 管理 - 仅限指定 VCN
+Allow dynamic-group cilium-k8s-nodes to manage vnic-attachments in compartment <YOUR_COMPARTMENT_NAME>
+  where target.vcn.id = '<YOUR_VCN_OCID>'
+
+# Subnet 使用 - 仅限指定 VCN
+Allow dynamic-group cilium-k8s-nodes to use subnets in compartment <YOUR_COMPARTMENT_NAME>
+  where target.vcn.id = '<YOUR_VCN_OCID>'
+
+# Private IP 使用 - 仅限指定 VCN
+Allow dynamic-group cilium-k8s-nodes to use private-ips in compartment <YOUR_COMPARTMENT_NAME>
+  where target.vcn.id = '<YOUR_VCN_OCID>'
+
+# NSG 使用 - 仅限指定 VCN
+Allow dynamic-group cilium-k8s-nodes to use network-security-groups in compartment <YOUR_COMPARTMENT_NAME>
+  where target.vcn.id = '<YOUR_VCN_OCID>'
+
+# ============================================
+# Instance 权限隔离方案 (选择其一)
+# ============================================
+
+# 方案A: 限制到 Dynamic Group 内的实例 (最严格，推荐)
+# 只允许操作属于该 Dynamic Group 的实例自身
+Allow dynamic-group cilium-k8s-nodes to manage instances in compartment <YOUR_COMPARTMENT_NAME>
+  where request.instance.id = target.instance.id
+
+# 方案B: 限制到特定 VCN 内的实例
+# 注意：此方案需要实例的 VNIC 在指定 VCN 内
+# Allow dynamic-group cilium-k8s-nodes to manage instances in compartment <YOUR_COMPARTMENT_NAME>
+#   where target.vcn.id = '<YOUR_VCN_OCID>'
+
+# 方案C: 使用 Tag 限制 (需要先给 K8s 节点打 Tag)
+# Allow dynamic-group cilium-k8s-nodes to manage instances in compartment <YOUR_COMPARTMENT_NAME>
+#   where target.resource.tag.<TagNamespace>.<TagKey> = '<TagValue>'
+
+# ============================================
+# 只读权限 - 保持 Compartment 级别
+# ============================================
+Allow dynamic-group cilium-k8s-nodes to inspect compartments in compartment <YOUR_COMPARTMENT_NAME>
+Allow dynamic-group cilium-k8s-nodes to inspect vcns in compartment <YOUR_COMPARTMENT_NAME>
+Allow dynamic-group cilium-k8s-nodes to read virtual-network-family in compartment <YOUR_COMPARTMENT_NAME>
+EOF
+
+# 获取VCN OCID
+oci network vcn list \
+  --compartment-id $COMPARTMENT_OCID \
+  --query 'data[].{name:"display-name", id:id}' \
+  --auth instance_principal
+```
+
+> **⚠️ 重要提示**:
+> 1. `manage instances` 权限是 VNIC attachment 操作所必需的
+> 2. 使用 `where` 子句可以有效限制权限范围
+> 3. **方案A** (限制到 Dynamic Group 内的实例) 是最安全的选择
+> 4. 请在测试环境验证后再应用到生产环境
+
+##### 验证权限配置
+
+```bash
+# 测试 VNIC 操作权限
+oci network vnic list \
+  --compartment-id $COMPARTMENT_OCID \
+  --auth instance_principal
+
+# 测试实例读取权限  
+oci compute instance get \
+  --instance-id $(curl -s http://169.254.169.254/opc/v1/instance/id) \
+  --auth instance_principal
+
+# 如果返回结果，说明权限配置正确
 ```
 
 ### 阶段2: 节点准备 (30分钟)
@@ -457,7 +561,7 @@ oci iam region list --auth instance_principal
 
 #### 2.2 配置Pod网络Subnet
 
-**选择方案A或方案B之一，小米请选择B** 
+**选择方案A或方案B之一，小米请选择B**  
 
 **方案A: 使用Subnet Tags (推荐 - 灵活且自动化)**
 
