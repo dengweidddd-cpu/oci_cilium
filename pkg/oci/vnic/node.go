@@ -17,6 +17,7 @@ package vnic
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/cilium/cilium/pkg/defaults"
 	"github.com/cilium/cilium/pkg/ipam"
@@ -24,6 +25,7 @@ import (
 	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	"github.com/cilium/cilium/pkg/lock"
 	"github.com/cilium/cilium/pkg/math"
+
 	// "github.com/cilium/cilium/pkg/oci/utils"
 	"github.com/cilium/cilium/pkg/oci/vnic/limits"
 	vnicTypes "github.com/cilium/cilium/pkg/oci/vnic/types"
@@ -73,6 +75,10 @@ func (n *Node) UpdatedNode(obj *v2.CiliumNode) {
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
 	n.k8sObj = obj
+	// Cache instance ID to avoid calling n.node.InstanceID() which would
+	// deadlock when getLimits() is called from within recalculate() where
+	// the ipam.Node mutex is already held.
+	n.instanceID = obj.InstanceID()
 }
 
 // PopulateStatusFields fills in the status field of the CiliumNode custom
@@ -85,6 +91,9 @@ func (n *Node) PopulateStatusFields(resource *v2.CiliumNode) {
 		func(instanceID, interfaceID string, rev ipamTypes.InterfaceRevision) error {
 			v, ok := rev.Resource.(*vnicTypes.VNIC)
 			if ok {
+				if isBareMetalShape(n.k8sObj.Spec.OCI.Shape) && !v.IsPrimary {
+					return nil
+				}
 				resource.Status.OCI.VNICs[interfaceID] = *v.DeepCopy()
 			}
 			return nil
@@ -101,6 +110,13 @@ func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationA
 	log.WithFields(logrus.Fields{
 		"node": n.instanceID,
 	}).Info("CreateInterface for instance")
+
+	n.mutex.RLock()
+	shape := n.k8sObj.Spec.OCI.Shape
+	n.mutex.RUnlock()
+	if isBareMetalShape(shape) {
+		return 0, errUnableToAttachVNIC, fmt.Errorf("additional VNIC creation is disabled for bare metal shape %s; allocate secondary IPs on the primary VNIC", shape)
+	}
 
 	l, limitsAvailable := n.getLimits()
 	if !limitsAvailable {
@@ -121,7 +137,6 @@ func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationA
 	}
 
 	ociSpec := resource.Spec.OCI
-	fmt.Errorf("VCNID: %s", ociSpec.VCNID)
 	bestSubnet := n.manager.FindSubnet(ociSpec.VCNID, ociSpec.AvailabilityDomain, toAllocate, ociSpec.SubnetTags)
 	if bestSubnet == nil {
 		return 0,
@@ -134,17 +149,15 @@ func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationA
 			)
 	}
 
-	// securityGroupIDs, err := n.getSecurityGroupIDs(ctx, ociSpec)
-	// if err != nil {
-	// 	return 0,
-	// 		errUnableToGetSecurityGroups,
-	// 		fmt.Errorf("%s %s", errUnableToGetSecurityGroups, err)
-	// }
+	securityGroupIDs, err := n.getSecurityGroupIDs(ctx, ociSpec)
+	if err != nil {
+		log.WithError(err).Warn("Unable to determine security groups, proceeding without NSG")
+	}
 
 	scopedLog = scopedLog.WithFields(logrus.Fields{
-		// "securityGroupIDs": securityGroupIDs,
-		"bestSubnetID": bestSubnet.ID,
-		"toAllocate":   toAllocate,
+		"securityGroupIDs": securityGroupIDs,
+		"bestSubnetID":     bestSubnet.ID,
+		"toAllocate":       toAllocate,
 	})
 	scopedLog.Info("No more IPs available, creating+attaching new VNIC")
 
@@ -152,7 +165,7 @@ func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationA
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
 
-	attachmentID, err := n.manager.api.AttachNetworkInterface(ctx, instanceID, bestSubnet.ID)
+	attachmentID, err := n.manager.api.AttachNetworkInterface(ctx, instanceID, bestSubnet.ID, securityGroupIDs)
 	if err != nil {
 		return 0, errUnableToAttachVNIC, fmt.Errorf("%s %s", errUnableToAttachVNIC, err)
 	}
@@ -192,7 +205,10 @@ func (n *Node) ResyncInterfacesAndIPs(ctx context.Context, scopedLog *logrus.Ent
 		return nil, -1, fmt.Errorf(errUnableToDetermineLimits)
 	}
 
-	instanceID := n.node.InstanceID()
+	instanceID := n.instanceID
+	if instanceID == "" {
+		return nil, -1, fmt.Errorf("unable to determine instance ID")
+	}
 	available = ipamTypes.AllocationMap{}
 
 	n.mutex.Lock()
@@ -206,9 +222,12 @@ func (n *Node) ResyncInterfacesAndIPs(ctx context.Context, scopedLog *logrus.Ent
 				log.Info("rev.Resource.(*vnicTypes.VNIC) failed")
 				return nil
 			}
+			if isBareMetalShape(n.k8sObj.Spec.OCI.Shape) && !e.IsPrimary {
+				return nil
+			}
 
 			n.vnics[e.ID] = *e
-			if e.IsPrimary {
+			if e.IsPrimary && !isBareMetalShape(n.k8sObj.Spec.OCI.Shape) {
 				log.Debug("Skip primary VNIC for OCI ResyncInterfacesAndIPs")
 				return nil
 			}
@@ -232,7 +251,9 @@ func (n *Node) ResyncInterfacesAndIPs(ctx context.Context, scopedLog *logrus.Ent
 		scopedLog.Warning("OCI instance not found! Please delete corresponding ciliumnode if instance has already been deleted.")
 		return nil, -1, fmt.Errorf("unable to retrieve VNICs")
 	}
-	remainAvailableVNICsCount += l.Adapters - len(n.vnics)
+	if !isBareMetalShape(n.k8sObj.Spec.OCI.Shape) {
+		remainAvailableVNICsCount += l.Adapters - len(n.vnics)
+	}
 
 	return available, remainAvailableVNICsCount, nil
 }
@@ -258,7 +279,7 @@ func (n *Node) PrepareIPAllocation(scopedLog *logrus.Entry) (*ipam.AllocationAct
 			"allocated": len(e.Addresses),
 		}).Info("PrepareIPAllocation: considering VNIC for allocation")
 
-		if e.IsPrimary {
+		if e.IsPrimary && !isBareMetalShape(n.k8sObj.Spec.OCI.Shape) {
 			continue
 		}
 
@@ -286,7 +307,11 @@ func (n *Node) PrepareIPAllocation(scopedLog *logrus.Entry) (*ipam.AllocationAct
 		}
 	}
 
-	a.EmptyInterfaceSlots = l.Adapters - len(n.vnics)
+	if isBareMetalShape(n.k8sObj.Spec.OCI.Shape) {
+		a.EmptyInterfaceSlots = 0
+	} else {
+		a.EmptyInterfaceSlots = l.Adapters - len(n.vnics)
+	}
 	log.WithFields(logrus.Fields{
 		"EmptyInterfaceSlots": a.EmptyInterfaceSlots,
 	}).Info("PrepareIPAllocation")
@@ -328,7 +353,7 @@ func (n *Node) PrepareIPRelease(excessIPs int, scopedLog *logrus.Entry) *ipam.Re
 			"numAddresses": len(e.Addresses),
 		}).Info("Considering VNIC for IP release")
 
-		if e.IsPrimary {
+		if e.IsPrimary && !isBareMetalShape(n.k8sObj.Spec.OCI.Shape) {
 			log.Info("Skip primary VNIC for OCI PrepareIPRelease")
 			continue
 		}
@@ -371,22 +396,19 @@ func (n *Node) ReleaseIPs(ctx context.Context, r *ipam.ReleaseAction) error {
 // GetMaximumAllocatableIPv4 returns the maximum amount of IPv4 addresses
 // that can be allocated to the instance
 func (n *Node) GetMaximumAllocatableIPv4() int {
-	return 32
+	l, limitsAvailable := n.getLimits()
+	if !limitsAvailable {
+		return 0
+	}
+	if isBareMetalShape(n.k8sObj.Spec.OCI.Shape) {
+		return l.IPv4
+	}
+	if l.Adapters <= 1 {
+		return 0
+	}
 
-	// n.mutex.RLock()
-	// defer n.mutex.RUnlock()
-
-	/*
-		// Retrieve l for the instance type
-		l, limitsAvailable := n.getLimitsLocked()
-		if !limitsAvailable {
-			return 0
-		}
-
-		// Return the maximum amount of IP addresses allocatable on the instance
-		// reserve Primary eni
-		return (l.Adapters - 1) * l.IPv4
-	*/
+	// Reserve primary VNIC (adapters - 1), each adapter can hold l.IPv4 IPs
+	return (l.Adapters - 1) * l.IPv4
 }
 
 // GetMinimumAllocatableIPv4 returns the minimum amount of IPv4 addresses that
@@ -406,43 +428,64 @@ func (n *Node) loggerLocked() *logrus.Entry {
 // getLimits returns the interface and IP limits of this node
 func (n *Node) getLimits() (ipamTypes.Limits, bool) {
 	n.mutex.RLock()
-	l, b := n.getLimitsLocked()
+	l, ok := n.getLimitsLocked()
+	shape := n.k8sObj.Spec.OCI.Shape
+	instanceID := n.instanceID
 	n.mutex.RUnlock()
-	return l, b
+
+	// Query instance-level max VNIC attachments outside the lock to avoid
+	// blocking other operations during the API call.
+	// Use n.instanceID (cached in UpdatedNode) instead of n.node.InstanceID()
+	// to avoid deadlock when called from within recalculate() where the
+	// ipam.Node mutex is already held.
+	if n.manager != nil && n.manager.api != nil && instanceID != "" {
+		if max, err := n.manager.api.GetInstanceMaxVnicAttachments(context.TODO(), instanceID); err == nil && max > 0 {
+			if !ok {
+				log.WithFields(logrus.Fields{
+					"shape":                shape,
+					"adaptersFromInstance": max,
+					"instanceID":           instanceID,
+				}).Info("getLimits: using instance-level maxVnicAttachments as fallback")
+				return ipamTypes.Limits{Adapters: max, IPv4: 32, IPv6: 32}, true
+			}
+			if max != l.Adapters {
+				log.WithFields(logrus.Fields{
+					"shape":                shape,
+					"adaptersFromShape":    l.Adapters,
+					"adaptersFromInstance": max,
+					"instanceID":           instanceID,
+				}).Info("getLimits: overriding adapters with instance-level maxVnicAttachments")
+			}
+			l.Adapters = max
+		} else if err != nil {
+			log.WithError(err).Warn("getLimits: failed to query instance max VNIC attachments")
+		}
+	}
+	if !ok {
+		return l, false
+	}
+
+	return l, true
+}
+
+func isBareMetalShape(shape string) bool {
+	return strings.HasPrefix(shape, "BM.")
 }
 
 // getLimitsLocked is the same function as getLimits, but assumes the n.mutex
-// is read locked.
+// is read locked. Does NOT make API calls.
 func (n *Node) getLimitsLocked() (ipamTypes.Limits, bool) {
 	l, ok := limits.Get(n.k8sObj.Spec.OCI.Shape)
 	if !ok {
 		return l, ok
 	}
 
-	// 打印形状级上限
 	log.WithFields(logrus.Fields{
 		"shape":             n.k8sObj.Spec.OCI.Shape,
 		"adaptersFromShape": l.Adapters,
 		"ipv4PerAdapter":    l.IPv4,
-		"instanceID":        n.node.InstanceID(),
-	}).Info("getLimitsLocked: shape-level limits")
-
-	// 用实例级 shape-config 的上限覆盖静态形状上限（Flex 形状尤其关键）
-	if n.manager != nil && n.manager.api != nil {
-		if max, err := n.manager.api.GetInstanceMaxVnicAttachments(context.TODO(), n.node.InstanceID()); err == nil && max > 0 {
-			if max != l.Adapters {
-				log.WithFields(logrus.Fields{
-					"shape":               n.k8sObj.Spec.OCI.Shape,
-					"adaptersFromShape":   l.Adapters,
-					"adaptersFromInstance": max,
-					"instanceID":          n.node.InstanceID(),
-				}).Info("getLimitsLocked: overriding adapters with instance-level maxVnicAttachments")
-			}
-			l.Adapters = max
-		} else if err != nil {
-			log.WithError(err).Warn("getLimitsLocked: failed to query instance max VNIC attachments")
-		}
-	}
+		"instanceID":        n.instanceID,
+	}).Debug("getLimitsLocked: shape-level limits")
 
 	return l, true
 }
@@ -474,12 +517,13 @@ func (n *Node) getSecurityGroupIDs(ctx context.Context, eniSpec vnicTypes.OciSpe
 
 	var securityGroups []string
 
-	n.manager.ForeachInstance(n.node.InstanceID(),
+	instanceID := n.instanceID
+	n.manager.ForeachInstance(instanceID,
 		func(instanceID, interfaceID string, rev ipamTypes.InterfaceRevision) error {
-			// e, ok := rev.Resource.(*vnicTypes.VNIC)
-			// if ok && e.Type == vnicTypes.VNICTypePrimary {
-			// 	securityGroups = append(securityGroups, e.SecurityGroupIDs...)
-			// }
+			e, ok := rev.Resource.(*vnicTypes.VNIC)
+			if ok && e.IsPrimary {
+				securityGroups = append(securityGroups, e.SecurityGroups...)
+			}
 			return nil
 		})
 

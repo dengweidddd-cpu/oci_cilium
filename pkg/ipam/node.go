@@ -438,7 +438,7 @@ func (n *Node) recalculate() {
 		"waitingForPoolMaintenance": n.waitingForPoolMaintenance,
 		"resyncNeeded":              n.resyncNeeded,
 		"remainingInterfaces":       remainingAvailableInterfaceCount,
-	}).Debug("Recalculated needed addresses")
+	}).Info("Recalculated needed addresses")
 }
 
 // allocationNeeded returns true if this node requires IPs to be allocated

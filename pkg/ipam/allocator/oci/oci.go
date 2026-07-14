@@ -17,6 +17,7 @@ package oci
 import (
 	"context"
 	"fmt"
+	"time"
 
 	operatorMetrics "github.com/cilium/cilium/operator/metrics"
 	operatorOption "github.com/cilium/cilium/operator/option"
@@ -26,6 +27,7 @@ import (
 	"github.com/cilium/cilium/pkg/logging"
 	"github.com/cilium/cilium/pkg/logging/logfields"
 	pkgClient "github.com/cilium/cilium/pkg/oci/client"
+	ociMetrics "github.com/cilium/cilium/pkg/oci/metrics"
 	"github.com/cilium/cilium/pkg/oci/vnic"
 	"github.com/cilium/cilium/pkg/oci/vnic/limits"
 
@@ -67,7 +69,7 @@ func (a *AllocatorOCI) Init(ctx context.Context) error {
 	// Init virtual network client
 	c, err := core.NewVirtualNetworkClientWithConfigurationProvider(config)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("failed to create OCI VirtualNetworkClient: %w", err)
 	}
 
 	ociClient.VirtualNetworkClient = &c
@@ -75,14 +77,14 @@ func (a *AllocatorOCI) Init(ctx context.Context) error {
 	// Init compute client
 	c2, err := core.NewComputeClientWithConfigurationProvider(config)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("failed to create OCI ComputeClient: %w", err)
 	}
 	ociClient.ComputeClient = &c2
 
-	// Init resource serach client
+	// Init resource search client
 	c3, err := resourcesearch.NewResourceSearchClientWithConfigurationProvider(config)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("failed to create OCI ResourceSearchClient: %w", err)
 	}
 	ociClient.ResourceSearchClient = &c3
 
@@ -109,18 +111,18 @@ func (a *AllocatorOCI) Init(ctx context.Context) error {
 // started to manage allocation based on CiliumNode custom resources
 func (a *AllocatorOCI) Start(ctx context.Context, getterUpdater ipam.CiliumNodeGetterUpdater) (allocator.NodeEventHandler, error) {
 	log.Info("Starting OCI VNIC allocator...")
-	// return nil, nil
 
 	var iMetrics ipam.MetricsAPI
 	if operatorOption.Config.EnableMetrics {
 		iMetrics = ipamMetrics.NewPrometheusMetrics(operatorMetrics.Namespace, operatorMetrics.Registry)
+		ociMetrics.Register(operatorMetrics.Registry)
 	} else {
 		iMetrics = &ipamMetrics.NoOpMetrics{}
 	}
 
 	mgr := vnic.NewInstancesManager(a.client)
 	nodeManager, err := ipam.NewNodeManager(mgr, getterUpdater, iMetrics,
-		operatorOption.Config.ParallelAllocWorkers, false, false)
+		operatorOption.Config.ParallelAllocWorkers, operatorOption.Config.OCIReleaseExcessIPs, false)
 	if err != nil {
 		return nil, fmt.Errorf("unable to initialize OCI node manager: %w", err)
 	}
@@ -128,6 +130,12 @@ func (a *AllocatorOCI) Start(ctx context.Context, getterUpdater ipam.CiliumNodeG
 	if err := nodeManager.Start(ctx); err != nil {
 		return nil, err
 	}
+
+	// Start VNIC garbage collector to clean up orphaned VNIC attachments
+	vnic.StartVNICGarbageCollector(ctx, a.client, vnic.GarbageCollectionParams{
+		RunInterval:    5 * time.Minute,
+		MaxPerInterval: 10,
+	})
 
 	return nodeManager, nil
 }

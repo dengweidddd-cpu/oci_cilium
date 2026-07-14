@@ -25,6 +25,7 @@ import (
 	"github.com/cilium/cilium/pkg/logging"
 	"github.com/cilium/cilium/pkg/logging/logfields"
 	"github.com/cilium/cilium/pkg/oci/client"
+	"github.com/cilium/cilium/pkg/oci/metadata"
 
 	"github.com/oracle/oci-go-sdk/v65/common"
 	"github.com/oracle/oci-go-sdk/v65/core"
@@ -72,12 +73,20 @@ func UpdateFromAPI(ctx context.Context, client *client.OCIClient) error {
 	var err error
 	vcnID := operatorOption.Config.OCIVCNID
 	if vcnID == "" {
-		return fmt.Errorf("OCI VCN ID could not be empty")
-		// TODO: https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm
-		// vcnID, err = metadata.GetVPCID(context.TODO())
-		// if err != nil {
-		// 	return err
-		// }
+		// Auto-detect VCN ID from the primary VNIC via instance metadata
+		vnicID, metaErr := metadata.GetPrimaryVNICID()
+		if metaErr != nil {
+			return fmt.Errorf("OCI VCN ID not set and auto-detection failed (metadata): %w", metaErr)
+		}
+
+		detectedVCN, detectErr := client.GetVCNIDByVNIC(ctx, vnicID)
+		if detectErr != nil {
+			return fmt.Errorf("OCI VCN ID not set and auto-detection failed (VCN lookup): %w", detectErr)
+		}
+
+		vcnID = detectedVCN
+		operatorOption.Config.OCIVCNID = vcnID
+		log.WithField("vcnID", vcnID).Info("Auto-detected VCN ID from primary VNIC")
 	}
 
 	fmt.Printf("Searching VCN info from OCI, vcnID %s", vcnID)
@@ -88,9 +97,9 @@ func UpdateFromAPI(ctx context.Context, client *client.OCIClient) error {
 			Text: common.String(vcnID),
 		},
 	}
-	r, err := client.ResourceSearchClient.SearchResources(context.Background(), req)
+	r, err := client.ResourceSearchClient.SearchResources(ctx, req)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("SearchResources for VCN %s failed: %w", vcnID, err)
 	}
 
 	if r.Items == nil || len(r.Items) == 0 {
@@ -102,40 +111,59 @@ func UpdateFromAPI(ctx context.Context, client *client.OCIClient) error {
 	log.Infof("Listing shapes with compartmentID %s", *compartmentID)
 
 	// List shapes (instance types)
-	request := core.ListShapesRequest{
-		CompartmentId: compartmentID,
-		// ImageId:       imageID,
-	}
-	// API: https://docs.oracle.com/en-us/iaas/api/#/en/iaas/20160918/Shape/ListShapes
-	r2, err := client.ComputeClient.ListShapes(ctx, request)
-	if err != nil {
-		return err
-	}
-
-	if r2.Items == nil || len(r2.Items) == 0 {
-		return fmt.Errorf("empty shape list returned by ListShapes")
-	}
-
 	limits.Lock()
 	defer limits.Unlock()
 
 	skippedShapes := []string{}
-	for _, shape := range r2.Items {
-		instType := *shape.Shape // name of the shape
-		if !strings.HasPrefix(instType, "VM.") {
-			skippedShapes = append(skippedShapes, instType)
+	var shapePage *string = nil
+	for {
+		request := core.ListShapesRequest{
+			CompartmentId: compartmentID,
+			Page:          shapePage,
+		}
+		// API: https://docs.oracle.com/en-us/iaas/api/#/en/iaas/20160918/Shape/ListShapes
+		r2, err := client.ComputeClient.ListShapes(ctx, request)
+		if err != nil {
+			return err
+		}
+
+		if r2.Items == nil || len(r2.Items) == 0 {
+			if shapePage == nil {
+				return fmt.Errorf("empty shape list returned by ListShapes")
+			}
+			break
+		}
+
+		for _, shape := range r2.Items {
+			if shape.Shape == nil {
+				continue
+			}
+			instType := *shape.Shape
+			if !strings.HasPrefix(instType, "VM.") && !strings.HasPrefix(instType, "BM.") {
+				skippedShapes = append(skippedShapes, instType)
+				continue
+			}
+
+			if shape.MaxVnicAttachments == nil {
+				skippedShapes = append(skippedShapes, instType)
+				continue
+			}
+			adapterLimit := *shape.MaxVnicAttachments
+			ipv4PerAdapter := 32
+			ipv6PerAdapter := 32
+
+			limits.m[instType] = ipamTypes.Limits{
+				Adapters: adapterLimit,
+				IPv4:     ipv4PerAdapter,
+				IPv6:     ipv6PerAdapter,
+			}
+		}
+
+		if r2.OpcNextPage != nil {
+			shapePage = r2.OpcNextPage
 			continue
 		}
-
-		adapterLimit := *shape.MaxVnicAttachments
-		ipv4PerAdapter := 32
-		ipv6PerAdapter := 32
-
-		limits.m[instType] = ipamTypes.Limits{
-			Adapters: adapterLimit,
-			IPv4:     ipv4PerAdapter,
-			IPv6:     ipv6PerAdapter,
-		}
+		break
 	}
 
 	log.WithFields(logrus.Fields{

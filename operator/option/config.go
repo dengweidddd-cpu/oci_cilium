@@ -544,8 +544,9 @@ type OperatorConfig struct {
 	// OCI options
 
 	// OCIVCNID allow user to specific vcn
-	OCIVCNID string
+	OCIVCNID                string
 	OCIUseInstancePrincipal bool
+	OCIReleaseExcessIPs     bool
 
 	// CiliumEndpointSlice options
 
@@ -715,6 +716,7 @@ func (c *OperatorConfig) Populate(vp *viper.Viper) {
 
 	c.OCIVCNID = vp.GetString(OCIVCNID)
 	c.OCIUseInstancePrincipal = vp.GetBool(OCIUseInstancePrincipal)
+	c.OCIReleaseExcessIPs = vp.GetBool(OCIReleaseExcessIPs)
 
 	// CiliumEndpointSlice options
 	c.CESMaxCEPsInCES = vp.GetInt(CESMaxCEPsInCES)

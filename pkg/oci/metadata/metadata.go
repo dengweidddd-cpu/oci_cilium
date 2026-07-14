@@ -15,9 +15,10 @@
 package metadata
 
 import (
+	"encoding/json"
 	"fmt"
-	//	"io"
 	"net/http"
+	"time"
 
 	"github.com/cilium/cilium/pkg/safeio"
 )
@@ -27,33 +28,28 @@ const (
 )
 
 func newClient() (*http.Client, error) {
-	c := http.Client{}
+	c := http.Client{Timeout: 10 * time.Second}
 	return &c, nil
-
-	// config := common.DefaultConfigProvider()
-	// c, err := core.NewComputeManagementClientWithConfigurationProvider(config)
-	// if err != nil {
-	// 	return nil, err
-	// }
-
-	// return &c, nil
 }
 
 func getMetadata(client *http.Client, path string) (string, error) {
 	url := metadataBaseURL + path
 	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return "", fmt.Errorf("create HTTP request failed: %v", err)
+	}
 	req.Header.Add("Authorization", "Bearer Oracle")
 
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("HTTP request failed: %v", err)
 	}
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("metadata service returned status code: %v", resp.StatusCode)
 	}
 
-	defer resp.Body.Close()
 	value, err := safeio.ReadAllLimit(resp.Body, safeio.MB)
 	if err != nil {
 		return "", fmt.Errorf("unable to read response for OCI metadata %q: %w", path, err)
@@ -84,19 +80,44 @@ func GetInstanceMetadata() (instanceID, instanceShape, availabilityDomain, vcnID
 		return
 	}
 
-	// TODO: hard code to get the mac of the first VNIC
-	// eth0MAC, err := getMetadata(client, "vnics/0/macAddr")
-	// if err != nil {
-	// 	return
-	// }
-
-	// TODO: get VCN info with VNIC info?
-
-	// vpcIDPath := fmt.Sprintf("network/interfaces/macs/%s/vpc-id", eth0MAC)
-	// vcnID, err = getMetadata(client, vpcIDPath)
-	// if err != nil {
-	// 	return
-	// }
+	// VCN ID is not directly available from metadata service;
+	// it will be resolved by the operator from the primary VNIC's subnet.
 
 	return
+}
+
+// vnicMetadata represents a VNIC entry from the instance metadata service
+type vnicMetadata struct {
+	VnicID          string `json:"vnicId"`
+	PrivateIP       string `json:"privateIp"`
+	SubnetCidrBlock string `json:"subnetCidrBlock"`
+	VirtualRouterIP string `json:"virtualRouterIp"`
+	MacAddr         string `json:"macAddr"`
+	NicIndex        int    `json:"nicIndex"`
+	VlanTag         int    `json:"vlanTag"`
+}
+
+// GetPrimaryVNICID returns the VNIC ID of the primary (first) VNIC from the
+// instance metadata service.
+func GetPrimaryVNICID() (string, error) {
+	client, err := newClient()
+	if err != nil {
+		return "", err
+	}
+
+	vnicsJSON, err := getMetadata(client, "vnics/")
+	if err != nil {
+		return "", fmt.Errorf("failed to get VNIC metadata: %w", err)
+	}
+
+	var vnics []vnicMetadata
+	if err := json.Unmarshal([]byte(vnicsJSON), &vnics); err != nil {
+		return "", fmt.Errorf("failed to parse VNIC metadata: %w", err)
+	}
+
+	if len(vnics) == 0 {
+		return "", fmt.Errorf("no VNICs found in metadata")
+	}
+
+	return vnics[0].VnicID, nil
 }

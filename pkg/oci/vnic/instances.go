@@ -35,12 +35,14 @@ type OCIAPI interface {
 	GetVPC(ctx context.Context, vpcID string) (*ipamTypes.VirtualNetwork, error)
 	ListVCNs(ctx context.Context) (ipamTypes.VirtualNetworkMap, error)
 	GetSecurityGroups(ctx context.Context) (types.SecurityGroupMap, error)
-	AttachNetworkInterface(ctx context.Context, instanceID, eniID string) (string, error)
+	AttachNetworkInterface(ctx context.Context, instanceID, subnetID string, securityGroupIDs []string) (string, error)
 	WaitVNICAttached(ctx context.Context, vnicAttachmentID string) (*vnicTypes.VNIC, error)
 	AssignPrivateIPAddresses(ctx context.Context, eniID string, toAllocate int) ([]string, error)
 	UnassignPrivateIPAddresses(ctx context.Context, eniID string, addresses []string) error
+	DeleteNetworkInterface(ctx context.Context, vnicAttachmentID string) error
+	GetDetachedVNICAttachments(ctx context.Context, maxResults int32) ([]string, error)
 	// 新增：获取实例级的 max VNIC attachments，用于覆盖形状目录的静态上限
-        GetInstanceMaxVnicAttachments(ctx context.Context, instanceID string) (int, error)
+	GetInstanceMaxVnicAttachments(ctx context.Context, instanceID string) (int, error)
 }
 
 // InstancesManager maintains the list of instances. It must be kept up to date
@@ -97,11 +99,12 @@ func (m *InstancesManager) Resync(ctx context.Context) time.Time {
 		return time.Time{}
 	}
 
-	// securityGroups, err := m.api.GetSecurityGroups(ctx)
-	// if err != nil {
-	// 	log.WithError(err).Warning("Unable to retrieve ECS security group list")
-	// 	return time.Time{}
-	// }
+	// Fetch security groups (NSG) for VNIC creation
+	securityGroups, err := m.api.GetSecurityGroups(ctx)
+	if err != nil {
+		log.WithError(err).Warning("Unable to retrieve OCI security group list, proceeding without NSG")
+		securityGroups = types.SecurityGroupMap{}
+	}
 
 	instances, err := m.api.ListInstances(ctx, vcns, subnets)
 	if err != nil {
@@ -110,17 +113,17 @@ func (m *InstancesManager) Resync(ctx context.Context) time.Time {
 	}
 
 	log.WithFields(logrus.Fields{
-		"numInstances": instances.NumInstances(),
-		"numVCNs":      len(vcns),
-		"numSubnets":   len(subnets),
-		// "numSecurityGroups": len(securityGroups),
+		"numInstances":      instances.NumInstances(),
+		"numVCNs":           len(vcns),
+		"numSubnets":        len(subnets),
+		"numSecurityGroups": len(securityGroups),
 	}).Info("Synchronize vcn/subnet/instance/vnic information from OCI successful")
 
 	m.mutex.Lock()
 	m.vcns = vcns
 	m.subnets = subnets
 	m.instances = instances
-	// m.securityGroups = securityGroups
+	m.securityGroups = securityGroups
 	m.mutex.Unlock()
 
 	return resyncStart
@@ -187,14 +190,14 @@ func (m *InstancesManager) FindSubnet(vpc, ad string, toAllocate int, subnetTags
 		}
 
 		/*
-		if subnet.AvailabilityZone == "" {
-			scopedLog.Debug("FindSubnet: skip availability domain filter as this is an OCI regional subnet")
-		} else {
-			if subnet.AvailabilityZone != ad {
-				scopedLog.Info("FindSubnet: skip this subnet due to availability domain mismatch")
-				continue
+			if subnet.AvailabilityZone == "" {
+				scopedLog.Debug("FindSubnet: skip availability domain filter as this is an OCI regional subnet")
+			} else {
+				if subnet.AvailabilityZone != ad {
+					scopedLog.Info("FindSubnet: skip this subnet due to availability domain mismatch")
+					continue
+				}
 			}
-		}
 		*/
 
 		if subnet.AvailableAddresses < toAllocate {

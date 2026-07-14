@@ -190,20 +190,20 @@ func (c *OCIClient) ListSubnets(ctx context.Context) (ipamTypes.SubnetMap, error
 
 // GetInstanceMaxVnicAttachments 返回实例级 shape-config 的 max VNIC attachments
 func (c *OCIClient) GetInstanceMaxVnicAttachments(ctx context.Context, instanceID string) (int, error) {
-    req := core.GetInstanceRequest{
-        InstanceId: &instanceID,
-    }
-    resp, err := c.ComputeClient.GetInstance(ctx, req)
-    if err != nil {
-        return 0, err
-    }
-    if resp.Instance.ShapeConfig == nil || resp.Instance.ShapeConfig.MaxVnicAttachments == nil {
-        // 没有取到，交由调用方使用原 limits 值
-        return 0, nil
-    }
+	req := core.GetInstanceRequest{
+		InstanceId: &instanceID,
+	}
+	resp, err := c.ComputeClient.GetInstance(ctx, req)
+	if err != nil {
+		return 0, err
+	}
+	if resp.Instance.ShapeConfig == nil || resp.Instance.ShapeConfig.MaxVnicAttachments == nil {
+		// 没有取到，交由调用方使用原 limits 值
+		return 0, nil
+	}
 	max := int(*resp.Instance.ShapeConfig.MaxVnicAttachments)
 	log.WithFields(logrus.Fields{
-		"instanceID":          instanceID,
+		"instanceID":           instanceID,
 		"adaptersFromInstance": max,
 	}).Info("GetInstanceMaxVnicAttachments: resolved")
 	return max, nil
@@ -214,181 +214,267 @@ func (c *OCIClient) GetInstanceMaxVnicAttachments(ctx context.Context, instanceI
 func (c *OCIClient) ListInstances(ctx context.Context, vcns ipamTypes.VirtualNetworkMap, subnets ipamTypes.SubnetMap) (*ipamTypes.InstanceMap, error) {
 	instanceMap := ipamTypes.NewInstanceMap()
 
-	request := core.ListInstancesRequest{
-		CompartmentId: &c.CompartmentID,
-	}
-	// TODO: use pagination
-	resp, err := c.ComputeClient.ListInstances(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.Items == nil || len(resp.Items) == 0 {
-		log.Warn("Get empty instance list from OCI")
-		return nil, nil
-	}
-
-	// NOTE: workaround with ListVnicAttachments as OCI doesn't provide ListENI api
-	for _, inst := range resp.Items {
-		if inst.LifecycleState != core.InstanceLifecycleStateRunning {
-			log.WithFields(logrus.Fields{
-				// "instanceID":   *inst.Id,
-				"instanceName": *inst.DisplayName,
-				"state":        inst.LifecycleState,
-			}).Debug("Skip non-running state OCI instance")
-
-			continue
-		}
-
-		request := core.ListVnicAttachmentsRequest{
+	var page *string = nil
+	for {
+		request := core.ListInstancesRequest{
 			CompartmentId: &c.CompartmentID,
-			InstanceId:    inst.Id,
+			Page:          page,
 		}
-		resp, err := c.ComputeClient.ListVnicAttachments(ctx, request)
+		resp, err := c.ComputeClient.ListInstances(ctx, request)
 		if err != nil {
-			return nil, fmt.Errorf("ListVnicAttachments failed: %v", err)
+			return nil, err
 		}
 
 		if resp.Items == nil || len(resp.Items) == 0 {
-			log.Warn("Get empty vnic attachment list from OCI")
-			continue
+			if page == nil {
+				log.Warn("Get empty instance list from OCI")
+			}
+			break
 		}
 
-		for _, va := range resp.Items {
-			// 仅统计 ATTACHED 的 VNIC，避免 DETACHING/DETACHED 干扰
-            		if va.LifecycleState != core.VnicAttachmentLifecycleStateAttached {
-                		continue
-            		}
-			if va.VnicId == nil {
-				// VNICs still in attaching process, just skip it
+		// NOTE: workaround with ListVnicAttachments as OCI doesn't provide ListENI api
+		for _, inst := range resp.Items {
+			if inst.LifecycleState != core.InstanceLifecycleStateRunning {
+				displayName := "<unknown>"
+				if inst.DisplayName != nil {
+					displayName = *inst.DisplayName
+				}
 				log.WithFields(logrus.Fields{
-					"vnicID":           "nil",
-					"vnicAttachmentID": va.Id,
-					"instanceID":       inst.Id,
-				}).Info("Skip VnicAttachment")
+					"instanceName": displayName,
+					"state":        inst.LifecycleState,
+				}).Debug("Skip non-running state OCI instance")
+
 				continue
 			}
-			vnicID := *va.VnicId
 
-			// Get VNIC details
-			request := core.GetVnicRequest{
-				VnicId: ociCommon.String(vnicID),
-			}
-			resp, err := c.VirtualNetworkClient.GetVnic(ctx, request)
-			if err != nil {
-				serviceErr, ok := ociCommon.IsServiceError(err)
-				if !ok {
-					return nil, fmt.Errorf("GetVnic failed: %v", err)
+			var vaPage *string = nil
+			for {
+				request := core.ListVnicAttachmentsRequest{
+					CompartmentId: &c.CompartmentID,
+					InstanceId:    inst.Id,
+					Page:          vaPage,
 				}
-
-				if serviceErr.GetHTTPStatusCode() == 404 {
-					log.WithFields(logrus.Fields{
-						"vnicID":           *va.VnicId,
-						"vnicAttachmentID": *va.Id,
-						// "instanceID":       *inst.Id,
-						"instanceName": *inst.DisplayName,
-					}).Info("GetVnic returned 404")
-					continue
-				}
-
-				return nil, fmt.Errorf("GetVnic failed: %v", err)
-			}
-
-			// Get private IP addresses on this VNIC
-			privateIPs := []string{}
-			{
-				req2 := core.ListPrivateIpsRequest{
-					VnicId: ociCommon.String(vnicID),
-				}
-				r2, err := c.VirtualNetworkClient.ListPrivateIps(ctx, req2)
+				resp, err := c.ComputeClient.ListVnicAttachments(ctx, request)
 				if err != nil {
-					return nil, fmt.Errorf("ListPrivateIps failed: %v", err)
+					return nil, fmt.Errorf("ListVnicAttachments failed: %v", err)
 				}
 
-				if r2.Items == nil {
-					log.Warn("Get empty private IP list for VNIC from OCI")
-					continue
+				if resp.Items == nil || len(resp.Items) == 0 {
+					break
 				}
 
-				for _, ip := range r2.Items {
-					if *ip.IsPrimary {
+				for _, va := range resp.Items {
+					// 仅统计 ATTACHED 的 VNIC，避免 DETACHING/DETACHED 干扰
+					if va.LifecycleState != core.VnicAttachmentLifecycleStateAttached {
 						continue
 					}
+					if va.VnicId == nil {
+						log.WithFields(logrus.Fields{
+							"vnicID":           "nil",
+							"vnicAttachmentID": va.Id,
+							"instanceID":       inst.Id,
+						}).Info("Skip VnicAttachment")
+						continue
+					}
+					vnicID := *va.VnicId
 
-					privateIPs = append(privateIPs, *ip.IpAddress)
+					// Get VNIC details
+					getVnicReq := core.GetVnicRequest{
+						VnicId: ociCommon.String(vnicID),
+					}
+					vnicResp, err := c.VirtualNetworkClient.GetVnic(ctx, getVnicReq)
+					if err != nil {
+						serviceErr, ok := ociCommon.IsServiceError(err)
+						if !ok {
+							return nil, fmt.Errorf("GetVnic failed: %v", err)
+						}
+
+						if serviceErr.GetHTTPStatusCode() == 404 {
+							log.WithFields(logrus.Fields{
+								"vnicID":           *va.VnicId,
+								"vnicAttachmentID": *va.Id,
+							}).Info("GetVnic returned 404")
+							continue
+						}
+
+						return nil, fmt.Errorf("GetVnic failed: %v", err)
+					}
+
+					// Get private IP addresses on this VNIC
+					privateIPs := []string{}
+					{
+						req2 := core.ListPrivateIpsRequest{
+							VnicId: ociCommon.String(vnicID),
+						}
+						r2, err := c.VirtualNetworkClient.ListPrivateIps(ctx, req2)
+						if err != nil {
+							return nil, fmt.Errorf("ListPrivateIps failed: %v", err)
+						}
+
+						if r2.Items == nil {
+							log.Warn("Get empty private IP list for VNIC from OCI")
+							continue
+						}
+
+						for _, ip := range r2.Items {
+							if ip.IsPrimary != nil && *ip.IsPrimary {
+								continue
+							}
+
+							if ip.IpAddress != nil {
+								privateIPs = append(privateIPs, *ip.IpAddress)
+							}
+						}
+					}
+
+					// VNIC information sum up
+					respVnic := vnicResp.Vnic
+					vnic := &vnicTypes.VNIC{
+						ID:             vnicID,
+						MAC:            *respVnic.MacAddress,
+						PrimaryIP:      *respVnic.PrivateIp,
+						IsPrimary:      *respVnic.IsPrimary,
+						Addresses:      privateIPs,
+						SecurityGroups: respVnic.NsgIds,
+					}
+
+					if va.DisplayName != nil {
+						vnic.Description = *respVnic.DisplayName
+					}
+					if va.AvailabilityDomain != nil {
+						vnic.AvailabilityDomain = *respVnic.AvailabilityDomain
+					}
+
+					vcnID := ""
+					subnetID := *respVnic.SubnetId
+					if subnets != nil {
+						if net, ok := subnets[subnetID]; ok {
+							vnic.Subnet.ID = subnetID
+							vnic.Subnet.CIDR = net.CIDR.String()
+							vcnID = net.VirtualNetworkID
+						}
+					}
+
+					if vcnID != "" && vcns != nil {
+						if vcn, ok := vcns[vcnID]; ok {
+							vnic.VCN.ID = vcnID
+							vnic.VCN.CidrBlocks = []string{vcn.PrimaryCIDR}
+							vnic.VCN.CidrBlocks = append(vnic.VCN.CidrBlocks, vcn.CIDRs...)
+						}
+					}
+
+					instanceMap.Update(*inst.Id, ipamTypes.InterfaceRevision{
+						Resource: vnic,
+					})
 				}
-			}
 
-			// VNIC information sum up
-			respVnic := resp.Vnic
-			vnic := &vnicTypes.VNIC{
-				ID:        vnicID,
-				MAC:       *respVnic.MacAddress,
-				PrimaryIP: *respVnic.PrivateIp,
-				IsPrimary: *respVnic.IsPrimary,
-				Addresses: privateIPs,
-			}
-
-			if va.DisplayName != nil {
-				vnic.Description = *respVnic.DisplayName
-			}
-			if va.AvailabilityDomain != nil {
-				vnic.AvailabilityDomain = *respVnic.AvailabilityDomain
-			}
-
-			vcnID := ""
-			subnetID := *respVnic.SubnetId
-			if subnets != nil {
-				if net, ok := subnets[subnetID]; ok {
-					vnic.Subnet.ID = subnetID
-					vnic.Subnet.CIDR = net.CIDR.String()
-					vcnID = net.VirtualNetworkID
+				if resp.OpcNextPage != nil {
+					vaPage = resp.OpcNextPage
+					continue
 				}
-			}
-
-			if vcnID != "" && vcns != nil {
-				if vcn, ok := vcns[vcnID]; ok {
-					vnic.VCN.ID = vcnID
-					vnic.VCN.CidrBlocks = []string{vcn.PrimaryCIDR}
-					vnic.VCN.CidrBlocks = append(vnic.VCN.CidrBlocks, vcn.CIDRs...)
-				}
-			}
-
-			if *inst.DisplayName == "m_node3" {
-				log.WithFields(logrus.Fields{
-					"instanceName": *inst.DisplayName,
-					"parsedVnic":   vnic,
-				}).Info("ListInstances")
-			}
-
-			instanceMap.Update(*inst.Id, ipamTypes.InterfaceRevision{
-				Resource: vnic,
-			})
+				break
+			} // end ListVnicAttachments pagination loop
 		}
+
+		if resp.OpcNextPage != nil {
+			page = resp.OpcNextPage
+			continue
+		}
+		break
 	}
 
-	// log.Infof("Final instance map: %v", *instanceMap)
 	return instanceMap, nil
 }
 
 func (c *OCIClient) GetVPC(ctx context.Context, vpcID string) (*ipamTypes.VirtualNetwork, error) {
-	panic("GetVPC not implemented by OCI")
-	return nil, nil
-}
-func (c *OCIClient) GetSecurityGroups(ctx context.Context) (types.SecurityGroupMap, error) {
-	return nil, nil
+	return nil, fmt.Errorf("GetVPC not implemented by OCI")
 }
 
-func (c *OCIClient) AttachNetworkInterface(ctx context.Context, instanceID, subnetID string) (string, error) {
+// GetVCNIDByVNIC resolves the VCN ID from a VNIC ID by looking up
+// the VNIC's subnet and then the subnet's VCN.
+func (c *OCIClient) GetVCNIDByVNIC(ctx context.Context, vnicID string) (string, error) {
+	resp, err := c.VirtualNetworkClient.GetVnic(ctx, core.GetVnicRequest{
+		VnicId: ociCommon.String(vnicID),
+	})
+	if err != nil {
+		return "", fmt.Errorf("GetVnic %s failed: %w", vnicID, err)
+	}
+
+	if resp.Vnic.SubnetId == nil {
+		return "", fmt.Errorf("VNIC %s has no subnet", vnicID)
+	}
+
+	subnetResp, err := c.VirtualNetworkClient.GetSubnet(ctx, core.GetSubnetRequest{
+		SubnetId: resp.Vnic.SubnetId,
+	})
+	if err != nil {
+		return "", fmt.Errorf("GetSubnet %s failed: %w", *resp.Vnic.SubnetId, err)
+	}
+
+	if subnetResp.Subnet.VcnId == nil {
+		return "", fmt.Errorf("subnet %s has no VCN", *resp.Vnic.SubnetId)
+	}
+
+	return *subnetResp.Subnet.VcnId, nil
+}
+func (c *OCIClient) GetSecurityGroups(ctx context.Context) (types.SecurityGroupMap, error) {
+	result := types.SecurityGroupMap{}
+
+	var limit int = 100
+	var page *string = nil
+	for {
+		request := core.ListNetworkSecurityGroupsRequest{
+			CompartmentId: &c.CompartmentID,
+			Limit:         &limit,
+			Page:          page,
+		}
+		resp, err := c.VirtualNetworkClient.ListNetworkSecurityGroups(ctx, request)
+		if err != nil {
+			return nil, fmt.Errorf("ListNetworkSecurityGroups failed: %w", err)
+		}
+
+		for _, nsg := range resp.Items {
+			if nsg.Id == nil || nsg.VcnId == nil {
+				continue
+			}
+			sg := &types.SecurityGroup{
+				ID:    *nsg.Id,
+				VPCID: *nsg.VcnId,
+			}
+			if nsg.FreeformTags != nil {
+				sg.Tags = nsg.FreeformTags
+			}
+			result[*nsg.Id] = sg
+		}
+
+		if resp.OpcNextPage != nil {
+			page = resp.OpcNextPage
+			continue
+		}
+		break
+	}
+
+	return result, nil
+}
+
+func (c *OCIClient) AttachNetworkInterface(ctx context.Context, instanceID, subnetID string, securityGroupIDs []string) (string, error) {
+	createDetails := &core.CreateVnicDetails{
+		SubnetId: &subnetID,
+		FreeformTags: map[string]string{
+			"cilium-managed": "true",
+			"instance-id":    instanceID,
+		},
+	}
+	if len(securityGroupIDs) > 0 {
+		createDetails.NsgIds = securityGroupIDs
+	}
+
 	resp, err := c.ComputeClient.AttachVnic(
 		ctx,
 		core.AttachVnicRequest{
 			AttachVnicDetails: core.AttachVnicDetails{
-				CreateVnicDetails: &core.CreateVnicDetails{
-					SubnetId: &subnetID,
-					// AssignPublicIp: common.Bool(false),
-				},
-				InstanceId: &instanceID,
+				CreateVnicDetails: createDetails,
+				InstanceId:        &instanceID,
 			},
 		})
 	if err != nil {
@@ -448,8 +534,42 @@ func (c *OCIClient) WaitVNICAttached(ctx context.Context, vnicAttachmentID strin
 
 	return &vnic, nil
 }
-func (c *OCIClient) DeleteNetworkInterface(ctx context.Context, vnicID string) error {
+func (c *OCIClient) DeleteNetworkInterface(ctx context.Context, vnicAttachmentID string) error {
+	_, err := c.ComputeClient.DetachVnic(ctx, core.DetachVnicRequest{
+		VnicAttachmentId: ociCommon.String(vnicAttachmentID),
+	})
+	if err != nil {
+		return fmt.Errorf("DetachVnic %s failed: %w", vnicAttachmentID, err)
+	}
+	log.WithField("vnicAttachmentID", vnicAttachmentID).Info("Successfully detached VNIC")
 	return nil
+}
+
+// GetDetachedVNICAttachments returns VNIC attachments that are not in ATTACHED state,
+// limited to maxResults. Used by the VNIC garbage collector.
+func (c *OCIClient) GetDetachedVNICAttachments(ctx context.Context, maxResults int32) ([]string, error) {
+	request := core.ListVnicAttachmentsRequest{
+		CompartmentId: &c.CompartmentID,
+	}
+	resp, err := c.ComputeClient.ListVnicAttachments(ctx, request)
+	if err != nil {
+		return nil, fmt.Errorf("ListVnicAttachments failed: %w", err)
+	}
+
+	var detached []string
+	for _, va := range resp.Items {
+		if va.Id == nil {
+			continue
+		}
+		// Collect DETACHED attachments for cleanup
+		if va.LifecycleState == core.VnicAttachmentLifecycleStateDetached {
+			detached = append(detached, *va.Id)
+			if int32(len(detached)) >= maxResults {
+				break
+			}
+		}
+	}
+	return detached, nil
 }
 
 // Allocate an IP address for the given VNIC
@@ -487,5 +607,47 @@ func (c *OCIClient) AssignPrivateIPAddresses(ctx context.Context, vnicID string,
 }
 
 func (c *OCIClient) UnassignPrivateIPAddresses(ctx context.Context, vnicID string, addresses []string) error {
+	for _, addr := range addresses {
+		// Find the private IP OCID by address + VNIC
+		listReq := core.ListPrivateIpsRequest{
+			VnicId:    ociCommon.String(vnicID),
+			IpAddress: ociCommon.String(addr),
+		}
+		listResp, err := c.VirtualNetworkClient.ListPrivateIps(ctx, listReq)
+		if err != nil {
+			return fmt.Errorf("ListPrivateIps for %s on VNIC %s failed: %w", addr, vnicID, err)
+		}
+
+		if listResp.Items == nil || len(listResp.Items) == 0 {
+			log.WithFields(logrus.Fields{
+				"vnicID": vnicID,
+				"ip":     addr,
+			}).Warn("UnassignPrivateIPAddresses: IP not found on VNIC, skipping")
+			continue
+		}
+
+		for _, ip := range listResp.Items {
+			if ip.IsPrimary != nil && *ip.IsPrimary {
+				continue
+			}
+			if ip.Id == nil {
+				continue
+			}
+
+			delReq := core.DeletePrivateIpRequest{
+				PrivateIpId: ip.Id,
+			}
+			_, err := c.VirtualNetworkClient.DeletePrivateIp(ctx, delReq)
+			if err != nil {
+				return fmt.Errorf("DeletePrivateIp %s (%s) on VNIC %s failed: %w", addr, *ip.Id, vnicID, err)
+			}
+
+			log.WithFields(logrus.Fields{
+				"vnicID":      vnicID,
+				"ip":          addr,
+				"privateIpId": *ip.Id,
+			}).Info("UnassignPrivateIPAddresses: successfully deleted private IP")
+		}
+	}
 	return nil
 }

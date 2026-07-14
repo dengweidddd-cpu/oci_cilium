@@ -491,7 +491,9 @@ func (n *NodeManager) Resync(ctx context.Context, syncTime time.Time) {
 	stats := resyncStats{}
 	sem := semaphore.NewWeighted(n.parallelWorkers)
 
-	for _, node := range n.GetNodesByIPWatermark() {
+	nodes := n.GetNodesByIPWatermark()
+
+	for _, node := range nodes {
 		err := sem.Acquire(ctx, 1)
 		if err != nil {
 			continue
